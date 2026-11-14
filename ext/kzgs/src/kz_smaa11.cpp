@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -111,6 +112,9 @@ float4 ps_blend(VSOut i) : SV_Target
 		wil::com_ptr_nothrow<ID3D11RasterizerState> rs;
 		wil::com_ptr_nothrow<ID3D11DepthStencilState> dss;
 		wil::com_ptr_nothrow<ID3D11BlendState> bs;
+		std::unique_ptr<GSTexture> aaSource;
+		GSTexture::Format aaSourceFormat = GSTexture::Format::Invalid;
+		int aaSourceW = 0, aaSourceH = 0;
 		std::string source; // SMAA.hlsl
 	};
 	Resources s_res;
@@ -432,22 +436,56 @@ float4 ps_blend(VSOut i) : SV_Target
 			s_origDoFxaa(dev, sTex, dTex);
 	}
 
+	GSTexture* SnapshotAaSource(GSDevice11* dev, GSTexture* source)
+	{
+		ID3D11Device* const d3d = dev->GetD3DDevice();
+		if (s_res.dev != d3d)
+		{
+			s_res = Resources{};
+			s_res.dev = d3d;
+		}
+
+		const int width = source->GetWidth();
+		const int height = source->GetHeight();
+		const GSTexture::Format format = source->GetFormat();
+		if (s_res.aaSourceW != width || s_res.aaSourceH != height || s_res.aaSourceFormat != format)
+		{
+			s_res.aaSource.reset(dev->CreateRenderTarget(width, height, format, false, false));
+			s_res.aaSourceW = width;
+			s_res.aaSourceH = height;
+			s_res.aaSourceFormat = format;
+			if (!s_res.aaSource)
+				Console.Error("kzgs: failed to allocate the D3D11 AA source snapshot (%dx%d)", width, height);
+		}
+
+		if (!s_res.aaSource)
+			return source;
+
+		// Directly sampling the freshly merged D3D11 target intermittently shifts the whole AA result by two native
+		// scanlines on NVIDIA. A resource copy makes the render-target-to-SRV transition explicit.
+		dev->CopyRect(source, s_res.aaSource.get(), source->GetRect(), 0, 0);
+		return s_res.aaSource.get();
+	}
+
 	void KzDoFXAA(GSDevice11* dev, GSTexture* sTex, GSTexture* dTex)
 	{
+		GSTexture* const aa_src = SnapshotAaSource(dev, sTex);
+
 		if (s_enabled.load())
 		{
-			if (!s_failed.load() && RunSmaa(dev, sTex, dTex))
-				return;
-			// A pending-clear source is a one-off; a missing shader file or a compile error is not.
-			if (!s_failed.load() && sTex->GetState() == GSTexture::State::Dirty)
+			if (s_failed.load() || !RunSmaa(dev, aa_src, dTex))
 			{
-				s_failed.store(true);
-				Console.Error("kzgs: SMAA failed, frames pass through unchanged");
+				// A pending-clear source is a one-off; a missing shader file or a compile error is not.
+				if (!s_failed.load() && aa_src->GetState() == GSTexture::State::Dirty)
+				{
+					s_failed.store(true);
+					Console.Error("kzgs: SMAA failed, frames pass through unchanged");
+				}
+				PassThrough(dev, aa_src, dTex);
 			}
-			PassThrough(dev, sTex, dTex);
-			return;
 		}
-		s_origDoFxaa(dev, sTex, dTex);
+		else
+			s_origDoFxaa(dev, aa_src, dTex);
 	}
 } // namespace
 
