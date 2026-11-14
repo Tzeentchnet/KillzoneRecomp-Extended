@@ -1358,6 +1358,57 @@ bursts (3.5, 3.5, 0, 0, 0, 3.4 ...) were first read as video. A fixed text regio
 - CAS frame-time cost; gameplay was verified by replay equality (0.0000 diff) rather than a fresh live gameplay burst after the fix.
 - Not edited (owned by others): the launcher's SMAA/Sharpening descriptions (`src/kz_launcher.cpp`).
 
+## Main-menu whole-frame jitter: D3D11 post-AA source transition (2026-11-14)
+
+This is separate from the dual-display-circuit blended-frame defect above. After that fix, the front-end could still
+move the entire game image vertically for several frames at a time.
+
+### Reproduction and controls
+
+- Exact D3D11 swap-chain captures at 2560x1440, auto 4x, SMAA: 67 of 96 menu frames at the baseline position and
+  29 displaced by 6 output pixels. Correlation measured the same movement in the menu text, menu strip, and upper
+  movie image. GS-internal capture found the equivalent displacement before crop and presentation: 16 rows in the
+  4096x3584 readback, which stores each row twice, or 8 rows in the 2560x1792 merge target (two native scanlines).
+- The existing `burst_analyze.py shift` result of 0.000 px was a false negative. Its static-pair filter ignores pairs
+  whose mean absolute difference is at least 0.1; the moving menu movie makes the affected pairs fail that filter.
+  The replacement measurement used temporally invariant bright interiors of the `OPTIONS / GAME / EXTRAS` glyphs.
+- Field parity, `DISPLAY1/2`, `DISPFB`, alternating framebuffers, texture-cache target selection, and the
+  `GSRendererHW::GetOutput()` page-derived offset did not correlate with the displaced frames. Both display
+  circuits had constant, identical geometry after the existing normalization, and the target page delta was zero.
+- Renderer controls: D3D12 with original FXAA was stable in 48 of 48 exact back-buffer frames. Vulkan presented
+  readback was stable in 96 of 96. D3D11 with all AA disabled was stable in 72 of 72; D3D11 with original PCSX2 FXAA
+  displaced 13 of 48. Therefore this was not specific to the custom SMAA shaders or their raw state save/restore.
+- D3D11 at 4x still displaced frames after crop, sharp scaling, and CAS were all disabled (2 of 48), ruling out the
+  later presentation chain. A 1x control did not reproduce in 24 frames. An explicit context flush and a separate
+  AA destination texture did not remove the error.
+
+### Exact boundary and mechanism
+
+Temporary paired readbacks recorded a vertical luminance profile from the AA source and destination in the same
+frame. For both original FXAA and custom SMAA, all 48 merge sources were stable, while one destination was translated
+by exactly 8 internal rows relative to its own source. Every written destination row matched source row `y + 8`;
+the bottom eight rows retained old target data. This locates the error in the immediate D3D11 render-target-to-SRV
+use between merge and AA, not in the GS output, interlace logic, AA algorithm, destination texture, or presentation.
+
+Copying the merge target to a same-size, same-format D3D11 texture before AA made all 48 paired source/destination
+profiles align. This acts as an explicit resource transition/resolve before the freshly rendered image is sampled.
+The lower-level NVIDIA D3D11 driver mechanism is not proven.
+
+### Fix and validation
+
+`ext/kzgs/src/kz_smaa11.cpp` now keeps a device-, size-, and format-matched AA source snapshot. `KzDoFXAA` copies the
+merged target into it with `GSDevice11::CopyRect`, then passes that snapshot to either custom SMAA or original PCSX2
+FXAA. Allocation failure is logged and falls back to the original direct source. This adds one full-resolution GPU
+copy only when the D3D11 post-AA slot runs.
+
+- SMAA exact back buffer: 29 of 96 displaced before; source-copy prototype 0 of 96; cleaned fix 0 of 72.
+- Original FXAA exact back buffer: 13 of 48 displaced before; cleaned fix 0 of 72.
+- D3D12 original FXAA control: 0 of 48 displaced.
+- The MSVC `killzone` target rebuilt successfully. No AA-source allocation or SMAA fallback errors were logged.
+
+Not verified: standalone PCSX2 on the same menu, other D3D11 GPUs/drivers, and the cost of the added copy on slower
+hardware.
+
 ## Sniper scope: aim mode 2 and the reticle block (2026-10-21, GitHub issue #3)
 Player report (confirmed by the owner on the shipped build): with the sniper scope the crosshair snaps back to the centre, and pulling hard shifts the view.
 - **Weapon definitions.** Weapon def +0x10 is the type; +0x178/+0x17C zoom min/max, +0x180 zoom time, byte +0x20 "can zoom". The zoom state machine `FUN_0021a120` (zoom factor `ctl+0x44C`, previous `ctl+0x450`, mode `ctl+0x454`) enters **mode 1** for ordinary weapons (first rifle, type 2, zoom 2.0) and **mode 2** when the type is 6 or 0x15. Only type 0x15 exists in the weapon table (def 0xA7EEF0 in the first mission's memory image: zoom 2.5 to 9.0 over 1 s) - that is the sniper rifle; no type 6 definition is loaded. So mode 2 is the scope-type weapon, not (only) a mounted gun. Type 0x15 does not need the can-zoom byte. The D-pad up/down axis changes the factor continuously in both modes.
