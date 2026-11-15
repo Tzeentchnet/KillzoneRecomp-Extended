@@ -6,7 +6,8 @@ built through static recompilation. It combines the
 components.
 
 The port supports Direct3D 11, Direct3D 12, and Vulkan rendering, high-refresh gameplay, ultrawide displays,
-mouse-and-keyboard controls, gamepads, internal resolution scaling, and optional AMD FidelityFX FSR 1.
+mouse-and-keyboard controls, gamepads, internal resolution scaling, optional AMD FidelityFX FSR 1, and experimental
+FidelityFX FSR 3 Super Resolution.
 
 > [!IMPORTANT]
 > **NEW FEATURE: AMD FidelityFX FSR 3.1.6 Super Resolution**
@@ -31,16 +32,20 @@ Windows x64.
 
 - D3D12 by default, Vulkan for the FSR presets, and a D3D11 compatibility renderer, with internal resolution
   scaling up to 8x.
+- An **FSR 1 quality** preset for 1440p output with Vulkan, 3x internal rendering, highest-detail mip sampling, and
+  one provider-owned sharpening pass.
 - A **60 FPS headroom** preset with balanced automatic scaling and Vulkan FSR 1 presentation upscaling.
 - Native 4:3 and 16:9 plus automatic, 21:9, and 32:9 ultrawide modes with centered HUD and menu presentation.
 - Independent world and weapon field-of-view controls with zoom-preserving tangent-space scaling.
 - High-refresh gameplay with real-time game-speed correction.
+- An external frame-generation setup preset for Lossless Scaling, AMD AFMF, and NVIDIA Smooth Motion, plus optional
+  even presentation pacing. In-engine frame generation is not implemented.
 - Raw mouse aim, rebindable keyboard controls, SDL3 controllers with DualShock 2 rumble, adjustable dead zone/range,
-  and dynamic button prompts.
+  dynamic keyboard/mouse prompts, and optional Xbox or Nintendo controller glyphs.
 - Anisotropic filtering, FXAA, D3D11 SMAA, sharp scaling, CAS sharpening, bounded 2x view distance, and an
   experimental 1x-4x model-detail distance control.
-- Default-off Vulkan FSR 1 spatial presentation, available through
-  [experimental configuration](docs/configuration.md#experimental-presentation-upscaler).
+- Default-off Vulkan FSR 1 spatial presentation, available through the launcher or
+  [configuration](docs/configuration.md#experimental-presentation-upscaler).
 - Default-off Vulkan FSR 3.1.6 Super Resolution in explicit experimental-input mode. This is SR only, not frame
   generation, and its synthetic depth/Optical Flow inputs can produce HUD or disocclusion ghosting.
 - Launcher-managed display, graphics, controls, audio, disc, and isolated testing settings.
@@ -87,15 +92,20 @@ This is a test build, not an official release.
 
 - Boot, movies, menus, profile creation, campaign gameplay, save/load, mouse/keyboard, controllers, high-refresh
   timing, and clean shutdown have been validated on the current Windows build.
+- Repeated chapter 8 checkpoint reloads and the chapter 11 stress gate pass after moving runtime-owned HLE RPC
+  bookkeeping outside the game's heap.
 - D3D11, D3D12, and Vulkan are covered by ISO-free renderer tests. D3D12 is the reference backend.
-- Intermittent effects or dialogue truncation can still occur during action-heavy combat. The current buffering
-  mitigation reduces the problem but does not eliminate it.
+- Long combat sessions can fragment the game's SPU2 sample allocation and cause weapon or effect sounds to drop.
+  Intermittent effects or dialogue truncation can also occur during action-heavy combat. These are still under
+  investigation.
 - VSync is recommended; disabling it can produce substantial tearing.
 - macOS/Apple Silicon work is experimental and deferred from the active release path.
 
 Not implemented:
 
 - Killzone Online, DNAS, network login, lobby, or multiplayer gameplay.
+- In-engine frame generation. External capture tools have launcher and pacing support, but have not yet completed
+  hands-on qualification.
 - DLSS, XeSS, FSR 2, or production-qualified temporal reconstruction. FSR 3 SR is available only as an explicit
   experiment using marked approximations; strict mode still fails closed because reliable gameplay depth, motion,
   and separate HUD/composition inputs are unavailable.
