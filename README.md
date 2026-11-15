@@ -29,14 +29,16 @@ Windows x64.
 
 ## Killzone PC port features
 
-- D3D11, D3D12, and Vulkan renderers with internal resolution scaling up to 8x.
+- D3D12 by default, Vulkan for the FSR presets, and a D3D11 compatibility renderer, with internal resolution
+  scaling up to 8x.
 - A **60 FPS headroom** preset with balanced automatic scaling and Vulkan FSR 1 presentation upscaling.
 - Native 4:3 and 16:9 plus automatic, 21:9, and 32:9 ultrawide modes with centered HUD and menu presentation.
 - Independent world and weapon field-of-view controls with zoom-preserving tangent-space scaling.
 - High-refresh gameplay with real-time game-speed correction.
 - Raw mouse aim, rebindable keyboard controls, SDL3 controllers with DualShock 2 rumble, adjustable dead zone/range,
   and dynamic button prompts.
-- Anisotropic filtering, FXAA, D3D11 SMAA, sharp scaling, CAS sharpening, and bounded 2x view distance.
+- Anisotropic filtering, FXAA, D3D11 SMAA, sharp scaling, CAS sharpening, bounded 2x view distance, and an
+  experimental 1x-4x model-detail distance control.
 - Default-off Vulkan FSR 1 spatial presentation, available through
   [experimental configuration](docs/configuration.md#experimental-presentation-upscaler).
 - Default-off Vulkan FSR 3.1.6 Super Resolution in explicit experimental-input mode. This is SR only, not frame

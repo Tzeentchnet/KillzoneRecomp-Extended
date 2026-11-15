@@ -141,7 +141,7 @@ namespace
         cfg.upscalerSharpening = 15;
         cfg.fsr3InputMode = KzgsFsr3InputMode::Strict;
         cfg.anisotropy = 16;
-        cfg.mipmapMode = KzMipmapMode::PS2;
+        cfg.mipmapMode = KzMipmapMode::HighestDetail;
         cfg.fxaa = false;
         cfg.smaa = false;
         cfg.bilinear = true;
@@ -512,7 +512,7 @@ namespace
                         applyFsr1QualityGraphicsPreset(cfg);
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("Vulkan, 3x internal rendering, FSR 1 with 15%% RCAS,\n"
-                                          "PS2 mip transitions, 16x anisotropy and no additional CAS or AA.\n"
+                                          "highest-detail mip sampling, 16x anisotropy and no additional CAS or AA.\n"
                                           "Designed for 1440p output.");
                     ImGui::SameLine();
                     if (ImGui::Button("60 FPS headroom"))
@@ -541,9 +541,13 @@ namespace
                     section("Output");
                     if (beginRows("output"))
                     {
-                        row("Renderer", "Choose the graphics API used to render and present the game.");
+                        row("Renderer",
+                            "Direct3D 12 is the default. Vulkan is selected by the FSR presets; Direct3D 11 remains "
+                            "available for compatibility and SMAA.");
                         enumCombo<KzRenderer>("##renderer", cfg.renderer,
-                                              {{KzRenderer::D3D11, "Direct3D 11"}, {KzRenderer::D3D12, "Direct3D 12"}, {KzRenderer::Vulkan, "Vulkan"}});
+                                              {{KzRenderer::D3D12, "Direct3D 12 (default)"},
+                                               {KzRenderer::Vulkan, "Vulkan (FSR)"},
+                                               {KzRenderer::D3D11, "Direct3D 11 (compatibility)"}});
                         row("Internal render scale",
                             "Balanced auto leaves raster headroom and uses presentation upscaling where needed. "
                             "Quality auto preserves the original behavior of covering the output height.");
@@ -736,11 +740,9 @@ namespace
                             "and low-detail background geometry.");
                         ImGui::SliderFloat("##renderdist", &cfg.renderDistance, 1.0f, 2.0f, "%.1fx");
                         row("Model detail distance",
-                            "Unavailable: elevated model LOD hangs Escape in interactive gameplay.");
-                        cfg.lodScale = 1.0f;
-                        ImGui::BeginDisabled();
-                        ImGui::SliderFloat("##lod", &cfg.lodScale, 1.0f, 1.0f, "Unavailable (1x)");
-                        ImGui::EndDisabled();
+                            "Keeps detailed model LODs farther away. Values above 1x are experimental; use 1x if "
+                            "level loading or pause-menu stability regresses.");
+                        ImGui::SliderFloat("##lod", &cfg.lodScale, 1.0f, 4.0f, "%.1fx");
                         row("Sharpening", "Extra edge contrast on the final picture (30 % by default).");
                         ImGui::SliderInt("##sharpen", &cfg.sharpen, 0, 100, cfg.sharpen == 0 ? "Off" : "%d%%");
                         ImGui::EndTable();
@@ -1084,16 +1086,17 @@ int kzLauncherSelfTest()
 
     cfg.aspect = KzAspect::Classic4x3;
     cfg.renderDistance = 1.5f;
+    cfg.lodScale = 2.5f;
     applyFsr1QualityGraphicsPreset(cfg);
     check(cfg.renderer == KzRenderer::Vulkan && cfg.upscale == 3 &&
               cfg.upscaler == KzgsUpscaler::FSR1 && cfg.upscalerSharpening == 15 &&
               cfg.fsr3InputMode == KzgsFsr3InputMode::Strict,
           "FSR 1 quality preset output contract");
-    check(cfg.anisotropy == 16 && cfg.mipmapMode == KzMipmapMode::PS2 && cfg.bilinear,
+    check(cfg.anisotropy == 16 && cfg.mipmapMode == KzMipmapMode::HighestDetail && cfg.bilinear,
           "FSR 1 quality preset texture controls");
     check(!cfg.fxaa && !cfg.smaa && cfg.sharpScaling && cfg.sharpen == 0,
           "FSR 1 quality preset presentation controls");
-    check(cfg.aspect == KzAspect::Classic4x3 && cfg.renderDistance == 1.5f &&
+    check(cfg.aspect == KzAspect::Classic4x3 && cfg.renderDistance == 1.5f && cfg.lodScale == 2.5f &&
               cfg.masterVolume == 37 && cfg.startLevel == 7,
           "FSR 1 quality preset preserves unrelated settings");
     check(!fsr3InputModeControlEnabled(cfg), "FSR 3 input mode control is disabled for FSR 1");

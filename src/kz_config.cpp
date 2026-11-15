@@ -40,7 +40,7 @@ namespace
     constexpr EnumName<KzWindowMode> kWindowModes[] = {
         {KzWindowMode::Windowed, "windowed"}, {KzWindowMode::Borderless, "borderless"}, {KzWindowMode::Fullscreen, "fullscreen"}};
     constexpr EnumName<KzRenderer> kRenderers[] = {
-        {KzRenderer::D3D11, "d3d11"}, {KzRenderer::D3D12, "d3d12"}, {KzRenderer::Vulkan, "vulkan"}};
+        {KzRenderer::D3D12, "d3d12"}, {KzRenderer::Vulkan, "vulkan"}, {KzRenderer::D3D11, "d3d11"}};
     constexpr EnumName<KzRenderScalePolicy> kRenderScalePolicies[] = {
         {KzRenderScalePolicy::Quality, "quality"}, {KzRenderScalePolicy::Balanced, "balanced"}};
     constexpr EnumName<KzgsFsr3InputMode> kFsr3InputModes[] = {
@@ -529,7 +529,7 @@ namespace
         c.glow = reader.boolean("Graphics", "Glow", c.glow);
         c.lensBlur = reader.boolean("Graphics", "LensBlur", c.lensBlur);
         c.renderDistance = reader.number("Graphics", "RenderDistance", c.renderDistance, 1.0f, 2.0f);
-        c.lodScale = reader.number("Graphics", "LodScale", c.lodScale, 1.0f, 1.0f);
+        c.lodScale = reader.number("Graphics", "LodScale", c.lodScale, 1.0f, 4.0f);
         c.fov = reader.numberWithAlias("Graphics", "FieldOfView", "Fov", c.fov, 0.0f, 180.0f);
         c.weaponFov =
             reader.numberWithAlias("Graphics", "WeaponFieldOfView", "WeaponFov", c.weaponFov, 0.0f, 180.0f);
@@ -896,7 +896,6 @@ int kzConfigSelfTest()
     check(writeText(baselinePath, baseline), "write baseline fixture");
     const ConfigLoadResult baselineLoad = loadConfigFile(baselinePath);
     KzConfig baselineExpected;
-    baselineExpected.renderer = KzRenderer::D3D12;
     baselineExpected.isoPath = "X:\\BYOD\\Killzone.iso";
     check(baselineLoad.document.diagnostics.empty(), "baseline fixture diagnostics");
     check(baselineLoad.config.renderScalePolicy == KzRenderScalePolicy::Quality,
@@ -1254,7 +1253,7 @@ int kzConfigSelfTest()
     const std::filesystem::path partialPath = root / "partial.ini";
     check(writeText(partialPath, "[Config]\nVersion=3\n[Display]\nVSync=0\n"), "write partial fixture");
     const ConfigLoadResult partial = loadConfigFile(partialPath);
-    check(!partial.config.vsync && partial.config.width == 0 && partial.config.renderer == KzRenderer::D3D11,
+    check(!partial.config.vsync && partial.config.width == 0 && partial.config.renderer == KzRenderer::D3D12,
           "partial file defaults");
     check(partial.document.diagnostics.empty(), "partial file diagnostics");
 
@@ -1301,12 +1300,15 @@ int kzConfigSelfTest()
           "duplicate-key diagnostic");
 
     const std::filesystem::path renderDistancePath = root / "render-distance.ini";
-    check(writeText(renderDistancePath, "[Config]\nVersion=3\n[Graphics]\nRenderDistance=4\n"),
-          "write render-distance fixture");
+    check(writeText(renderDistancePath,
+                    "[Config]\nVersion=3\n[Graphics]\nRenderDistance=4\nLodScale=8\n"),
+          "write detail-distance fixture");
     const ConfigLoadResult renderDistance = loadConfigFile(renderDistancePath);
-    check(renderDistance.config.renderDistance == 2.0f, "render-distance safety clamp");
-    check(hasDiagnostic(renderDistance, DiagnosticLevel::Warning, "Graphics", "RenderDistance", "4"),
-          "render-distance clamp diagnostic");
+    check(renderDistance.config.renderDistance == 2.0f && renderDistance.config.lodScale == 4.0f,
+          "detail-distance safety clamps");
+    check(hasDiagnostic(renderDistance, DiagnosticLevel::Warning, "Graphics", "RenderDistance", "4") &&
+              hasDiagnostic(renderDistance, DiagnosticLevel::Warning, "Graphics", "LodScale", "8"),
+          "detail-distance clamp diagnostics");
 
     const std::filesystem::path malformedPath = root / "malformed.ini";
     check(writeText(malformedPath,
@@ -1317,7 +1319,7 @@ int kzConfigSelfTest()
           "write malformed-value fixture");
     const ConfigLoadResult malformed = loadConfigFile(malformedPath);
     check(malformed.config.windowMode == KzWindowMode::Borderless && malformed.config.width == 0 &&
-              malformed.config.vsync && malformed.config.renderer == KzRenderer::D3D11 &&
+              malformed.config.vsync && malformed.config.renderer == KzRenderer::D3D12 &&
               malformed.config.renderDistance == 1.0f &&
               malformed.config.defaultProfile == KzDefaultProfileName,
           "malformed values rejected");

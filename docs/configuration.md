@@ -45,15 +45,20 @@ preserved, and saves retain the disc path and all bindings. A build refuses to o
 
 ## Graphics
 
-- `Renderer=d3d11|d3d12|vulkan` selects the backend. SMAA is available only under D3D11; FXAA is portable.
+- `Renderer=d3d11|d3d12|vulkan` selects the backend. D3D12 is the default for a new configuration, while the FSR
+  presets select Vulkan. D3D11 remains available for compatibility and is the only backend with SMAA; FXAA is
+  portable.
 - `Upscale=0..8` selects automatic (`0`) or fixed (`1..8`) internal supersampling.
 - `RenderScalePolicy=quality|balanced` selects the automatic policy when `Upscale=0`.
 - `Aspect=4:3|16:9|auto|21:9|32:9|stretch` controls presentation. Ultrawide modes widen
   the world while keeping HUD and menus in the central 16:9 region. Stretch fills by distortion.
 - `Mipmapping=ps2` preserves authored mip transitions. `Mipmapping=highest` always samples the base mip for draws
-  that enable mipmapping.
+  that enable mipmapping. The FSR 1 quality preset uses `highest` so an authored ground-texture mip boundary does
+  not appear as a moving horizontal blur band.
 - `RenderDistance=1..2` scales far distance and fog together. Values above 2 expose incomplete distant geometry and
   are clamped.
+- `LodScale=1..4` moves detailed model LODs farther from the camera. Values above 1 are experimental and default to
+  off (`1`); return to `1` if level loading or pause-menu stability regresses.
 - `FieldOfView` and `WeaponFieldOfView` are horizontal degrees measured at 16:9. `0` keeps the game defaults
   (approximately 87 degrees world and 73 degrees weapon). Zooming retains its tangent-space magnification.
   `Fov` and `WeaponFov` remain accepted migration aliases; canonical names win and are written on save.
@@ -88,8 +93,9 @@ unchanged. At an output already smaller than the internal source, FSR 1 safely r
 
 The launcher's **Graphics** tab exposes Off, FSR 1, and experimental FSR 3 Super Resolution selection plus provider
 sharpening. Its **FSR 1 quality** preset selects
-Vulkan, 3x internal rendering, FSR 1 with 15% RCAS, PS2 mip transitions, 16x anisotropy, and disables the separate
-CAS and AA passes. This is the recommended starting point for 1440p output. DLSS and XeSS remain unavailable.
+Vulkan, 3x internal rendering, FSR 1 with 15% RCAS, highest-detail mip sampling, 16x anisotropy, and disables the
+separate CAS and AA passes. This is the recommended starting point for 1440p output. DLSS and XeSS remain
+unavailable.
 
 The same settings can be edited directly:
 

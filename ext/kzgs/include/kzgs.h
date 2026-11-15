@@ -62,7 +62,7 @@ enum class KzgsMipmapMode : int
 
 struct KzgsConfig
 {
-	KzgsRenderer renderer = KzgsRenderer::D3D11;
+	KzgsRenderer renderer = KzgsRenderer::D3D12;
 	int upscale = 1;                                   // internal resolution multiplier, 1..8
 	KzgsTextureFilter textureFiltering = KzgsTextureFilter::PS2;
 	int anisotropy = 0;                                // 0 (off), 2, 4, 8, 16

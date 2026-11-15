@@ -62,7 +62,7 @@ struct KzConfig
     int threadedGraphics = -1; // -1 = auto (US on, PAL off), 0 = off, 1 = on
 
     // Graphics
-    KzRenderer renderer = KzRenderer::D3D11;
+    KzRenderer renderer = KzRenderer::D3D12;
     KzRenderScalePolicy renderScalePolicy = KzRenderScalePolicy::Quality;
     int upscale = 0; // integer GS render multiplier; 0 = automatic policy from physical output size
     KzgsUpscaler upscaler = KzgsUpscaler::Off; // experimental presentation provider, independent of Upscale
@@ -87,7 +87,7 @@ struct KzConfig
     bool lensBlur = false;   // blur + overlay while the camera has a lens texture (rain)
     // View distance (docs/findings.md "Draw distance and LOD"). 1 = original.
     float renderDistance = 1.0f; // 1..2; farther views expose spawns and low-detail background geometry
-    float lodScale = 1.0f;       // forced to 1: elevated values hang Escape in interactive gameplay
+    float lodScale = 1.0f;       // 1..4; higher keeps detailed model LODs farther away
     float fov = 0.0f;            // 0 = native; otherwise horizontal degrees at 16:9
     float weaponFov = 0.0f;      // 0 = native; otherwise first-person weapon horizontal degrees
 

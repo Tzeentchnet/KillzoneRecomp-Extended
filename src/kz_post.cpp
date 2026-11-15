@@ -56,7 +56,7 @@ namespace
     constexpr float kRenderDistanceMin = 1.0f;
     constexpr float kRenderDistanceMax = 2.0f;
     constexpr float kLodScaleMin = 1.0f;
-    constexpr float kLodScaleMax = 1.0f;
+    constexpr float kLodScaleMax = 4.0f;
 
     bool g_motionBlur = false;
     bool g_glow = false;
@@ -623,17 +623,6 @@ namespace
         return true;
     }
 
-    KzPostDetailSettings enforceDetailSafety(KzPostDetailSettings settings, bool reportDiagnostics)
-    {
-        if (settings.renderDistance > 1.0f && settings.lodScale > 1.0f)
-        {
-            if (reportDiagnostics)
-                std::fprintf(stderr,
-                             "[kz] elevated RenderDistance and LodScale are unsafe together; using LodScale=1.0\n");
-            settings.lodScale = 1.0f;
-        }
-        return settings;
-    }
 }
 
 KzPostDetailSettings kzPostResolveDetailSettings(const KzConfig &config, bool reportDiagnostics)
@@ -645,7 +634,7 @@ KzPostDetailSettings kzPostResolveDetailSettings(const KzConfig &config, bool re
     settings.lodScale =
         resolveDetailValue("KZ_LOD_SCALE", std::getenv("KZ_LOD_SCALE"), config.lodScale,
                            kLodScaleMin, kLodScaleMax, reportDiagnostics);
-    return enforceDetailSafety(settings, reportDiagnostics);
+    return settings;
 }
 
 void kzPostInstall(PS2Runtime &runtime)
@@ -737,7 +726,10 @@ void kzPostInstall(PS2Runtime &runtime)
     if (g_lodScale != 1.0f)
     {
         viewHooked = true;
-        viewOk = hook(runtime, kLodScaleApply, &lodScaleApply, g_origLodScaleApply) && viewOk;
+        const bool lodOk = hook(runtime, kLodScaleApply, &lodScaleApply, g_origLodScaleApply);
+        if (!lodOk)
+            g_lodScale = 1.0f;
+        viewOk = lodOk && viewOk;
     }
     std::printf("[kz] view distance: render x%.2f, LOD x%.2f (%s)\n", g_renderDistance, g_lodScale,
                 !viewHooked ? "original; no hooks" : viewOk ? "selected hooks installed" : "HOOK FAILED");
@@ -773,6 +765,8 @@ int kzPostSelfTest()
           "detail setting upper clamp");
     check(resolveDetailValue("KZ_RENDER_DISTANCE", "4", 1.0f, kRenderDistanceMin, kRenderDistanceMax, false) == 2.0f,
           "render-distance safety cap");
+    check(resolveDetailValue("KZ_LOD_SCALE", "8", 1.0f, kLodScaleMin, kLodScaleMax, false) == 4.0f,
+          "model-detail safety cap");
     check(resolveDetailValue("test", "-1", 1.0f, 0.25f, 16.0f, false) == 0.25f,
           "detail setting lower clamp");
     check(resolveDetailValue("test", "nan", 1.0f, 1.0f, 16.0f, false) == 1.0f &&
@@ -798,9 +792,6 @@ int kzPostSelfTest()
               !withinCharacterLodTarget(
                   9.0f, -1.0f, -1.0f, 11.0f, 1.0f, 1.0f, {0.0f, 0.0f, 0.0f}, 1.0f),
           "character LOD probe center filter");
-    const KzPostDetailSettings safeDetail = enforceDetailSafety({2.0f, 4.0f}, false);
-    check(safeDetail.renderDistance == 2.0f && safeDetail.lodScale == 1.0f,
-          "unsafe combined detail controls are rejected");
     check(isRenderZoneFogCall(0x001C1C30u) && isRenderZoneFogCall(0x001C1D08u) &&
               isRenderZoneFogCall(0x001EE260u) && !isRenderZoneFogCall(0x00151188u),
           "RenderZone fog call-site filter");

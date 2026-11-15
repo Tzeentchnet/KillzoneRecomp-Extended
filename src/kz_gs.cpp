@@ -1424,6 +1424,8 @@ int kzGsSelfTest()
     KzConfig legacy;
     check(legacy.sharpScaling, "SharpScaling defaults to enabled for presentation");
     KzgsConfigV1 renderer;
+    check(legacy.renderer == KzRenderer::D3D12 && renderer.renderer == KzgsRenderer::D3D12,
+          "product and KzGS configurations default to D3D12");
     renderer.upscale = 3;
     renderer.casSharpness = 30;
     applyUpscalerConfig(legacy, renderer);
