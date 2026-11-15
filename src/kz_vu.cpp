@@ -7,7 +7,11 @@
 #include "runtime/ps2_host_vu.h"
 #include "runtime/ps2_host_vu0.h"
 #include "runtime/ps2_dma_stats.h"
+#include "runtime/ps2_memory.h"
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +27,10 @@ namespace
 {
     PS2Runtime *g_runtime = nullptr;
     uint64_t g_codeGeneration = ~0ull;
-    constexpr uint32_t kBudget = 1u << 24; // run programs to their E bit (the runtime's VIF1 is synchronous)
+    bool g_vu1WatchdogTripped = false;
+    constexpr uint32_t kSliceCycles = 65536u;
+    constexpr uint32_t kDefaultProgramCycleLimit = 3000000u;
+    uint32_t g_programCycleLimit = kDefaultProgramCycleLimit;
 
     void onXgkick(void *, const uint8_t *packet, uint32_t bytes, uint32_t)
     {
@@ -62,6 +69,259 @@ namespace
         std::chrono::steady_clock::time_point start = last;
     };
     Vu1Stats g_vu1Stats;
+
+    struct Vu1WatchdogCapture
+    {
+        bool valid = false;
+        bool hasRuntimeState = false;
+        uint64_t callSequence = 0u;
+        uint32_t startPc = 0u;
+        uint32_t top = 0u;
+        uint32_t itop = 0u;
+        uint32_t fbrst = 0u;
+        uint64_t codeGeneration = 0u;
+        uint32_t headerQw = 0u;
+        uint32_t header[4] = {};
+        VIFRegisters vif{};
+        Vif1UnpackTrace headerWriter{};
+        std::array<uint8_t, kKzvuDataSize> data{};
+    };
+
+    struct Vu1WatchdogDebug
+    {
+        bool enabled = false;
+        bool unpackTraceEnabled = true;
+        std::filesystem::path dir;
+        uint64_t calls = 0u;
+        Vu1WatchdogCapture capture;
+    };
+    Vu1WatchdogDebug g_vu1WatchdogDebug;
+
+    const char *unpackSourceKindName(Vif1UnpackSourceKind kind)
+    {
+        switch (kind)
+        {
+        case Vif1UnpackSourceKind::GuestData:
+            return "guest-data";
+        case Vif1UnpackSourceKind::Row:
+            return "row";
+        case Vif1UnpackSourceKind::Column:
+            return "column";
+        case Vif1UnpackSourceKind::Protected:
+            return "protected";
+        case Vif1UnpackSourceKind::Unchanged:
+            return "unchanged";
+        default:
+            return "unknown";
+        }
+    }
+
+    void setupVu1WatchdogDebug()
+    {
+        g_vu1WatchdogDebug = {};
+        const char *dump = std::getenv("KZ_VU1_WATCHDOG_DUMP");
+        if (!(dump && *dump))
+            return;
+
+        g_vu1WatchdogDebug.dir = dump;
+        std::error_code ec;
+        std::filesystem::create_directories(g_vu1WatchdogDebug.dir, ec);
+        if (ec)
+        {
+            std::fprintf(stderr, "[kz] VU1 watchdog dump disabled: cannot create %s: %s\n",
+                         g_vu1WatchdogDebug.dir.string().c_str(), ec.message().c_str());
+            g_vu1WatchdogDebug.dir.clear();
+            return;
+        }
+        g_vu1WatchdogDebug.enabled = true;
+        if (const char *trace = std::getenv("KZ_VU1_UNPACK_TRACE"); trace && *trace == '0')
+            g_vu1WatchdogDebug.unpackTraceEnabled = false;
+        std::fprintf(stderr, "[kz] VU1 watchdog pre-state capture enabled: %s\n",
+                     g_vu1WatchdogDebug.dir.string().c_str());
+        if (!g_vu1WatchdogDebug.unpackTraceEnabled)
+            std::fprintf(stderr, "[kz] VU1 UNPACK provenance tracing disabled\n");
+    }
+
+    void setupVu1WatchdogLimit()
+    {
+        g_programCycleLimit = kDefaultProgramCycleLimit;
+        const char *value = std::getenv("KZ_VU1_WATCHDOG_CYCLES");
+        if (!(value && *value))
+            return;
+
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        if (end == value || *end != '\0' || parsed == 0u || parsed > UINT32_MAX)
+        {
+            std::fprintf(stderr,
+                         "[kz] ignoring invalid KZ_VU1_WATCHDOG_CYCLES=%s; using %u cycles\n",
+                         value, kDefaultProgramCycleLimit);
+            return;
+        }
+        g_programCycleLimit = static_cast<uint32_t>(parsed);
+        std::fprintf(stderr, "[kz] VU1 watchdog diagnostic limit: %u cycles\n",
+                     g_programCycleLimit);
+    }
+
+    void captureVu1WatchdogInput(uint32_t startPc, uint32_t top, uint32_t itop, uint32_t fbrst,
+                                 uint64_t codeGeneration)
+    {
+        Vu1WatchdogDebug &debug = g_vu1WatchdogDebug;
+        if (!debug.enabled)
+            return;
+
+        Vu1WatchdogCapture &capture = debug.capture;
+        capture = {};
+        capture.valid = true;
+        capture.callSequence = ++debug.calls;
+        capture.startPc = startPc;
+        capture.top = top & 0x3FFu;
+        capture.itop = itop & 0x3FFu;
+        capture.fbrst = fbrst;
+        capture.codeGeneration = codeGeneration;
+        capture.headerQw = (capture.top + 473u) & 0x3FFu;
+        std::memcpy(capture.data.data(), kzvuDataMem(), capture.data.size());
+        std::memcpy(capture.header, capture.data.data() + capture.headerQw * 16u,
+                    sizeof(capture.header));
+
+        if (g_runtime)
+        {
+            const PS2Memory &memory = g_runtime->memory();
+            capture.hasRuntimeState = true;
+            capture.vif = memory.vif1_regs;
+            capture.headerWriter = memory.m_vif1HeaderWriter[capture.headerQw];
+        }
+    }
+
+    bool writeWatchdogBinary(const std::filesystem::path &path, const void *data, size_t size)
+    {
+        errno = 0;
+        FILE *file = std::fopen(path.string().c_str(), "wb");
+        if (!file)
+        {
+            std::fprintf(stderr, "[kz] VU1 watchdog dump failed to open %s: %s\n",
+                         path.string().c_str(), std::strerror(errno));
+            return false;
+        }
+        const size_t written = std::fwrite(data, 1u, size, file);
+        const int closeResult = std::fclose(file);
+        if (written != size || closeResult != 0)
+        {
+            std::fprintf(stderr, "[kz] VU1 watchdog dump failed to write %s\n",
+                         path.string().c_str());
+            return false;
+        }
+        return true;
+    }
+
+    void printUnpackTrace(FILE *file, const char *prefix, const Vif1UnpackTrace &trace)
+    {
+        std::fprintf(
+            file,
+            "%s sequence=%llu command=0x%08x stream_offset=0x%x source_bytes=0x%x "
+            "payload_mapped=%u payload_source=0x%08x watched_source_kind=%s watched_mapped=%u "
+            "watched_source=0x%08x tag=0x%08x tag_id=%u destination_qw=0x%03x vectors=%u "
+            "tops=0x%03x cycle=0x%08x mode=%u mask=0x%08x watched_qw=0x%03x write_index=%u\n",
+            prefix, static_cast<unsigned long long>(trace.sequence), trace.command, trace.streamOffset,
+            trace.sourceBytes, trace.payloadSourceMapped ? 1u : 0u, trace.payloadSourceAddress,
+            unpackSourceKindName(trace.watchedSourceKind), trace.watchedSourceMapped ? 1u : 0u,
+            trace.watchedSourceAddress, trace.sourceTagAddress, trace.sourceTagId, trace.destinationQw,
+            trace.writeVectors, trace.tops, trace.cycle, trace.mode, trace.mask, trace.watchedQw,
+            trace.watchedWriteIndex);
+    }
+
+    void dumpVu1WatchdogState(uint64_t executionCycles, uint32_t tpc)
+    {
+        Vu1WatchdogDebug &debug = g_vu1WatchdogDebug;
+        Vu1WatchdogCapture &capture = debug.capture;
+        if (!debug.enabled || !capture.valid)
+            return;
+
+        char stem[128];
+        if (capture.startPc == 0xFFFFFFFFu)
+            std::snprintf(stem, sizeof(stem), "vu1_watchdog_%06llu_mscnt",
+                          static_cast<unsigned long long>(capture.callSequence));
+        else
+            std::snprintf(stem, sizeof(stem), "vu1_watchdog_%06llu_mscal_%03x",
+                          static_cast<unsigned long long>(capture.callSequence), capture.startPc);
+
+        const std::filesystem::path preDataPath = debug.dir / (std::string(stem) + "_pre_data.bin");
+        const std::filesystem::path postDataPath = debug.dir / (std::string(stem) + "_post_data.bin");
+        const std::filesystem::path microPath = debug.dir / (std::string(stem) + "_micro.bin");
+        const std::filesystem::path metadataPath = debug.dir / (std::string(stem) + ".txt");
+        writeWatchdogBinary(preDataPath, capture.data.data(), capture.data.size());
+        writeWatchdogBinary(postDataPath, kzvuDataMem(), kKzvuDataSize);
+        writeWatchdogBinary(microPath, kzvuCodeMem(), kKzvuCodeSize);
+
+        errno = 0;
+        FILE *metadata = std::fopen(metadataPath.string().c_str(), "wb");
+        if (!metadata)
+        {
+            std::fprintf(stderr, "[kz] VU1 watchdog dump failed to open %s: %s\n",
+                         metadataPath.string().c_str(), std::strerror(errno));
+            return;
+        }
+
+        std::fprintf(metadata, "format=2\ncall_sequence=%llu\ncall=%s\nstart_pc=0x%08x\n"
+                               "tpc=0x%03x\nexecution_cycles=%llu\nabsolute_cycles=%llu\n"
+                               "vpu_stat=0x%08x\ntop=0x%03x\nitop=0x%03x\nfbrst=0x%08x\n"
+                               "code_generation=%llu\nunpack_trace_enabled=%u\n"
+                               "header_qw=0x%03x\nheader_byte_offset=0x%04x\n"
+                               "header_x=0x%08x\nheader_y=0x%08x\nheader_z=0x%08x\n"
+                               "header_z_signed=%d\nheader_z_low16=0x%04x\nheader_z_low16_mod12=%u\n"
+                               "header_w=0x%08x\n",
+                     static_cast<unsigned long long>(capture.callSequence),
+                     capture.startPc == 0xFFFFFFFFu ? "MSCNT" : "MSCAL", capture.startPc, tpc,
+                     static_cast<unsigned long long>(executionCycles),
+                     static_cast<unsigned long long>(kzvuCycles()), kzvuVpuStat(), capture.top,
+                     capture.itop, capture.fbrst,
+                     static_cast<unsigned long long>(capture.codeGeneration),
+                     debug.unpackTraceEnabled ? 1u : 0u, capture.headerQw,
+                     capture.headerQw * 16u + 8u, capture.header[0], capture.header[1],
+                     capture.header[2], static_cast<int32_t>(capture.header[2]),
+                     capture.header[2] & 0xFFFFu, (capture.header[2] & 0xFFFFu) % 12u,
+                     capture.header[3]);
+
+        if (capture.hasRuntimeState)
+        {
+            const VIFRegisters &vif = capture.vif;
+            std::fprintf(metadata,
+                         "vif_stat=0x%08x\nvif_fbrst=0x%08x\nvif_err=0x%08x\n"
+                         "vif_mark=0x%08x\nvif_cycle=0x%08x\nvif_mode=0x%08x\n"
+                         "vif_num=0x%08x\nvif_mask=0x%08x\nvif_code=0x%08x\n"
+                         "vif_itops=0x%03x\nvif_base=0x%03x\nvif_ofst=0x%03x\n"
+                         "vif_tops=0x%03x\nvif_itop=0x%03x\nvif_top=0x%03x\n"
+                         "vif_row=%08x,%08x,%08x,%08x\nvif_col=%08x,%08x,%08x,%08x\n",
+                         vif.stat, vif.fbrst, vif.err, vif.mark, vif.cycle, vif.mode, vif.num,
+                         vif.mask, vif.code, vif.itops, vif.base, vif.ofst, vif.tops, vif.itop,
+                         vif.top, vif.row[0], vif.row[1], vif.row[2], vif.row[3], vif.col[0],
+                         vif.col[1], vif.col[2], vif.col[3]);
+            printUnpackTrace(metadata, "header_writer", capture.headerWriter);
+
+            const PS2Memory &memory = g_runtime->memory();
+            const uint64_t traceEnd = memory.m_vif1UnpackTraceSequence;
+            const uint64_t traceBegin =
+                traceEnd > PS2Memory::kVif1UnpackTraceCapacity
+                    ? traceEnd - PS2Memory::kVif1UnpackTraceCapacity + 1u
+                    : 1u;
+            for (uint64_t sequence = traceBegin; sequence <= traceEnd; ++sequence)
+            {
+                const Vif1UnpackTrace &trace =
+                    memory.m_vif1UnpackTrace[(sequence - 1u) % memory.m_vif1UnpackTrace.size()];
+                if (trace.sequence == sequence)
+                    printUnpackTrace(metadata, "recent_unpack", trace);
+            }
+        }
+
+        if (std::fclose(metadata) != 0)
+        {
+            std::fprintf(stderr, "[kz] VU1 watchdog dump failed to finish %s\n",
+                         metadataPath.string().c_str());
+            return;
+        }
+        std::fprintf(stderr, "[kz] VU1 watchdog state written: %s\n",
+                     metadataPath.string().c_str());
+    }
 
     void vu1StatsInit()
     {
@@ -154,33 +414,65 @@ namespace
         kzvuSetTop(top, itop);
     }
 
-    void finish(uint32_t *vpuStat)
+    bool finish(uint32_t *vpuStat, uint32_t startPc, uint64_t cycleStart)
     {
-        for (int i = 0; i < 16 && kzvuRunning() && (kzvuVpuStat() & 0x0600u) == 0u; ++i)
-            kzvuContinue(kBudget);
+        uint64_t cycles = kzvuCycles() - cycleStart;
+        while (kzvuRunning() && (kzvuVpuStat() & 0x0600u) == 0u &&
+               cycles < g_programCycleLimit && !(g_runtime && g_runtime->isStopRequested()))
+        {
+            const uint32_t remaining = static_cast<uint32_t>(g_programCycleLimit - cycles);
+            kzvuContinue(remaining < kSliceCycles ? remaining : kSliceCycles);
+            cycles = kzvuCycles() - cycleStart;
+        }
+        if (kzvuRunning() && (kzvuVpuStat() & 0x0600u) == 0u &&
+            !(g_runtime && g_runtime->isStopRequested()))
+        {
+            if (startPc == 0xFFFFFFFFu)
+                std::fprintf(stderr,
+                             "[kz] fatal: VU1 MSCNT exceeded PCSX2's %u-cycle watchdog at TPC=0x%03x; stopping instead of releasing incomplete VU output\n",
+                             g_programCycleLimit, kzvuTPC());
+            else
+                std::fprintf(stderr,
+                             "[kz] fatal: VU1 MSCAL start=0x%03x exceeded PCSX2's %u-cycle watchdog at TPC=0x%03x; stopping instead of releasing incomplete VU output\n",
+                             startPc, g_programCycleLimit, kzvuTPC());
+            dumpVu1WatchdogState(cycles, kzvuTPC());
+            g_vu1WatchdogTripped = true;
+            if (g_runtime)
+                g_runtime->requestFatalStop();
+        }
         if (vpuStat)
             *vpuStat = (*vpuStat & ~0x0600u) | (kzvuVpuStat() & 0x0600u);
+        return !g_vu1WatchdogTripped;
     }
 
-    void onMscal(uint32_t startPc, uint32_t top, uint32_t itop, uint32_t fbrst, uint64_t gen, uint32_t *vpuStat)
+    bool onMscal(uint32_t startPc, uint32_t top, uint32_t itop, uint32_t fbrst, uint64_t gen, uint32_t *vpuStat)
     {
+        if (g_vu1WatchdogTripped)
+            return false;
+        captureVu1WatchdogInput(startPc, top, itop, fbrst, gen);
         prepare(top, itop, fbrst, gen);
         const uint64_t c0 = kzvuCycles();
-        kzvuExecute(startPc, kBudget);
-        finish(vpuStat);
+        kzvuExecute(startPc, std::min(kSliceCycles, g_programCycleLimit));
+        const bool completed = finish(vpuStat, startPc, c0);
         if (ps2DmaStatsEnabled())
             ps2DmaStats().vu1Cycles.fetch_add(kzvuCycles() - c0, std::memory_order_relaxed);
         if (g_vu1Stats.enabled)
             vu1StatsSample(startPc);
+        return completed;
     }
 
-    void onMscnt(uint32_t top, uint32_t itop, uint32_t fbrst, uint64_t gen, uint32_t *vpuStat)
+    bool onMscnt(uint32_t top, uint32_t itop, uint32_t fbrst, uint64_t gen, uint32_t *vpuStat)
     {
+        if (g_vu1WatchdogTripped)
+            return false;
+        captureVu1WatchdogInput(0xFFFFFFFFu, top, itop, fbrst, gen);
         prepare(top, itop, fbrst, gen);
-        kzvuExecute(0xFFFFFFFFu, kBudget);
-        finish(vpuStat);
+        const uint64_t c0 = kzvuCycles();
+        kzvuExecute(0xFFFFFFFFu, std::min(kSliceCycles, g_programCycleLimit));
+        const bool completed = finish(vpuStat, 0xFFFFFFFFu, c0);
         if (g_vu1Stats.enabled)
             vu1StatsSample(0xFFFFFFFFu);
+        return completed;
     }
 
     // ---- VU0 micro mode (VCALLMS / VCALLMSR) -------------------------------------------------------------------------
@@ -536,6 +828,7 @@ bool kzVuInstall(std::string *error)
     const char *mode0 = std::getenv("KZ_VU0");
     const bool vu1Builtin = mode && std::strcmp(mode, "builtin") == 0;
     const bool vu0Builtin = mode0 && std::strcmp(mode0, "interp") == 0;
+    g_vu1WatchdogDebug = {};
     if (vu1Builtin)
         std::cout << "[kz] VU1: PS2Recomp interpreter (KZ_VU=builtin)" << std::endl;
     if (vu0Builtin)
@@ -543,6 +836,16 @@ bool kzVuInstall(std::string *error)
     if (vu1Builtin && vu0Builtin)
         return true;
 
+    g_vu1WatchdogTripped = false;
+    if (!vu1Builtin)
+    {
+        setupVu1WatchdogLimit();
+        setupVu1WatchdogDebug();
+    }
+    else
+    {
+        g_programCycleLimit = kDefaultProgramCycleLimit;
+    }
     vu1StatsInit();
     KzvuConfig vc; // Killzone GameIndex: vuClampMode 0 (both VUs), IbitHack on (the kzvu defaults)
     vc.useJit = !(mode && std::strcmp(mode, "interp") == 0);
@@ -596,4 +899,6 @@ bool kzVuInstall(std::string *error)
 void kzVuBindRuntime(PS2Runtime &runtime)
 {
     g_runtime = &runtime;
+    runtime.memory().setVif1UnpackTraceEnabled(
+        g_vu1WatchdogDebug.enabled && g_vu1WatchdogDebug.unpackTraceEnabled);
 }

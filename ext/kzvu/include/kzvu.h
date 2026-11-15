@@ -109,6 +109,8 @@ uint32_t kzvuExecute(uint32_t startPcBytes, uint32_t maxCycles);
 uint32_t kzvuContinue(uint32_t maxCycles);
 // VBS1: a program is running (started and has not reached its E bit, i.e. it ran out of budget).
 bool kzvuRunning();
+// Current VU1 TPC as a byte address in micro memory.
+uint32_t kzvuTPC();
 // VU1 half of VU0's VPU_STAT: 0x100 VBS1 busy, 0x200 VDS1 stopped on D bit, 0x400 VTS1 stopped on T bit,
 // 0x1000 XGKICK in progress (interpreter only).
 uint32_t kzvuVpuStat();

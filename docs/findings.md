@@ -1016,9 +1016,9 @@ reflection data.
   (default 20), LodStaticMeshResource/LodSkinnedMeshResource "LOD Info" tables. The 4x hook logs the actual
   `1.436 -> 5.742` setter transformation independently of RenderZone controls. The earlier frame-rate and image
   deltas remain preliminary, not range-qualification evidence.
-- Config: `[Graphics] RenderDistance=1..2` (default 1 = original), `LodScale=1` (disabled); env
-  `KZ_RENDER_DISTANCE`, `KZ_LOD_SCALE`. The hands-on Escape retest froze at LOD 4x even with render distance 1x, so
-  product configuration now clamps LOD to 1x and does not install its experimental hook.
+- Config: `[Graphics] RenderDistance=1..2` (default 1 = original), experimental `LodScale=1..4` (default 1); env
+  `KZ_RENDER_DISTANCE`, `KZ_LOD_SCALE`. The October hands-on Escape retest froze at LOD 4x even with render distance
+  1x, so the control remains opt-in and its level-load and pause-menu stability warning is shown in the launcher.
 
 ### 3. Shadows (identified, not changed)
 Materials carry "Cast Static Shadows / Cast Dynamic Shadows / Receives Dynamic Shadows" (MeshResource +0x?, light classes), shader variants PROJECTIVESHADOW
@@ -1408,6 +1408,34 @@ copy only when the D3D11 post-AA slot runs.
 
 Not verified: standalone PCSX2 on the same menu, other D3D11 GPUs/drivers, and the cost of the added copy on slower
 hardware.
+
+## Mission 8 target-designator HUD overlap (2026-11-15)
+
+The lower-right `ANGLE`, `LOCK`, and `POWER` strings appear complete while the player runs but lose their prefixes
+after the target designator settles. Matched GS-internal and exact back-buffer captures localize the loss before
+presentation: the boundary follows the first-person weapon silhouette rather than a crop or scissor rectangle.
+
+### Draw boundary and controls
+
+- The source PSMT8 HUD atlas contains the complete strings. The right-side text is one quad at
+  `x=369.5..424.1`, `y=335.3..371.3` in the native 512x448 GS coordinate space.
+- Its final-frame draw uses `FBP=0`, `FBW=8`, the full `0..511 x 0..447` scissor, alpha blending, and `GEQUAL`
+  depth testing. Depth writes are disabled. A synchronized software-renderer before/after dump shows all three
+  strings complete immediately after this draw.
+- Later first-person designator mesh draws write color over the text. A representative settled batch spans
+  `x=303.8..382.1`, crossing the text's left edge by about 12.6 native pixels. The corresponding running batch
+  spans `x=262.9..351.5`, ending about 18 pixels before the text. The text quad itself changes by at most 1/16 pixel.
+- The same suffix boundary is present on D3D11, D3D12, Vulkan, and the software GS renderer, at 1x and 4x, with
+  presentation crop enabled and disabled, and with the game in native 4:3 and 16:9 modes. Exact swap-chain output
+  agrees with GS-internal output, ruling out post-processing and presentation.
+
+### Original behavior and decision
+
+An uploader-described [original-PS2 Mission 8 playthrough](https://www.youtube.com/watch?v=EGgNl75rzhI&t=62s)
+shows the same settled designator covering the three text prefixes at 1:02-1:04. The behavior is therefore
+game-authored rather than a port or renderer regression. No GS draw-signature workaround or guest patch was added:
+making the complete stationary text visible would be an intentional compatibility divergence and should only be
+considered later as an explicit, optional UX change.
 
 ## Sniper scope: aim mode 2 and the reticle block (2026-10-21, GitHub issue #3)
 Player report (confirmed by the owner on the shipped build): with the sniper scope the crosshair snaps back to the centre, and pulling hard shifts the view.
@@ -2140,6 +2168,12 @@ temporal change was 8.8006; the deactivation edge was 3.4884 versus 2.9091 post-
 reversible mesh delta appears above scene motion. The diagnostic remains useful for attribution, but character LOD
 is a no-go for this milestone: no launcher setting replaces `LodScale`, the product clamp stays 1x, and hands-on or
 campaign/high-water probe gates are not justified.
+
+The 2026-11-14 graphics-quality revisit re-exposed the existing global `LodScale` hook at 1x-4x for opt-in
+qualification; the default and all presets remain 1x. This availability change does not invalidate the October
+stability result. The FSR 1 quality preset separately switched from authored PS2 mip transitions to highest-detail
+mip sampling, because the moving horizontal blur boundary is a texture-mip transition rather than a model-LOD
+transition.
 
 Render-distance qualification now has a repeatable campaign gate. `tools/scripts/gfx03_campaign_gate.ps1` clones the
 testing card for each baseline/render-2x arm, requires the selected chapter, uniform frames, no missing target or host

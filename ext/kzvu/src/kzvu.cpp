@@ -349,6 +349,11 @@ bool kzvuRunning()
 	return (VU0.VI[REG_VPU_STAT].UL & 0x100) != 0;
 }
 
+uint32_t kzvuTPC()
+{
+	return VU1.VI[REG_TPC].UL << 3;
+}
+
 uint32_t kzvuVpuStat()
 {
 	return VU0.VI[REG_VPU_STAT].UL & 0xFF00;

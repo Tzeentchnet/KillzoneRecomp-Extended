@@ -132,6 +132,17 @@ namespace
     uint64_t g_hardwareWatchAfterVsync = 0;
     bool g_hardwareWatchArmed = false;
     bool g_vectorNextHeaderWatch = false;
+    struct ReferenceWatch
+    {
+        uint32_t ownerVtable = 0;
+        uint32_t countOffset = 0;
+        uint32_t dataOffset = 0;
+        uint32_t entryVtable = 0;
+        bool enabled = false;
+        bool stop = false;
+    };
+    ReferenceWatch g_referenceWatch;
+    int g_referenceReports = 0;
 
     uint32_t rd32(uint32_t address) { return *reinterpret_cast<const uint32_t *>(g_rdram + address); }
 
@@ -621,6 +632,85 @@ namespace
 
     bool inRam(uint32_t a, uint32_t bytes = 4) { return a < PS2_RAM_SIZE && bytes <= PS2_RAM_SIZE - a; }
 
+    void checkReferencedFree(const R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t pointer = reg(ctx, 4);
+        if (!g_referenceWatch.enabled || !inRam(pointer) || rd32(pointer) != g_referenceWatch.entryVtable)
+            return;
+
+        const uint32_t requiredOwnerBytes =
+            std::max(g_referenceWatch.countOffset + 2u * sizeof(uint32_t),
+                     g_referenceWatch.dataOffset + sizeof(uint32_t));
+        if (requiredOwnerBytes > PS2_RAM_SIZE)
+            return;
+
+        for (uint32_t owner = 0x00100000u; owner <= PS2_RAM_SIZE - requiredOwnerBytes; owner += sizeof(uint32_t))
+        {
+            if (rd32(owner) != g_referenceWatch.ownerVtable)
+                continue;
+
+            const uint32_t count = rd32(owner + g_referenceWatch.countOffset);
+            const uint32_t capacity = rd32(owner + g_referenceWatch.countOffset + sizeof(uint32_t));
+            const uint32_t data = rd32(owner + g_referenceWatch.dataOffset);
+            if (count == 0u || count > 4096u || capacity < count || capacity > 4096u ||
+                (data & (sizeof(uint32_t) - 1u)) != 0u || !inRam(data, count * sizeof(uint32_t)))
+                continue;
+
+            for (uint32_t index = 0; index < count; ++index)
+            {
+                if (rd32(data + index * sizeof(uint32_t)) != pointer)
+                    continue;
+
+                if (++g_referenceReports <= 16)
+                {
+                    std::lock_guard<std::mutex> lock(g_reportLock);
+                    std::fprintf(stderr,
+                                 "[win06] FREE WHILE REFERENCED: entry 0x%08x vtable 0x%08x, owner 0x%08x "
+                                 "vtable 0x%08x index %u/%u data 0x%08x, free ra 0x%06x at vsync %llu\n",
+                                 pointer, g_referenceWatch.entryVtable, owner, g_referenceWatch.ownerVtable,
+                                 index, count, data, reg(ctx, 31),
+                                 static_cast<unsigned long long>(vsyncTick()));
+                    std::fprintf(stderr, "[win06]   owner:");
+                    for (uint32_t offset = 0; offset < 0x40u && inRam(owner + offset); offset += sizeof(uint32_t))
+                        std::fprintf(stderr, " %08x", rd32(owner + offset));
+                    std::fprintf(stderr, "\n[win06]   entries:");
+                    for (uint32_t i = 0; i < count; ++i)
+                    {
+                        const uint32_t entry = rd32(data + i * sizeof(uint32_t));
+                        std::fprintf(stderr, " [%u]=%08x(vt=%08x)", i, entry, inRam(entry) ? rd32(entry) : 0u);
+                    }
+                    std::fprintf(stderr, "\n[win06]   ctx gprs:");
+                    for (int r : {2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 29, 31})
+                        std::fprintf(stderr, " r%d=0x%08x", r, reg(ctx, r));
+                    std::fprintf(stderr, "\n");
+                    const uint32_t stack = reg(ctx, 29);
+                    if (inRam(stack, 0x100u))
+                    {
+                        std::fprintf(stderr, "[win06]   guest return words at sp 0x%08x:", stack);
+                        int printed = 0;
+                        for (uint32_t offset = 0; offset < 0x100u && printed < 16; offset += sizeof(uint32_t))
+                        {
+                            const uint32_t word = rd32(stack + offset);
+                            if (word >= 0x00100000u && word < 0x00600000u && (word & 3u) == 0u)
+                            {
+                                std::fprintf(stderr, " +0x%x=0x%08x", offset, word);
+                                ++printed;
+                            }
+                        }
+                        std::fprintf(stderr, "\n");
+                    }
+                    CONTEXT hostContext{};
+                    RtlCaptureContext(&hostContext);
+                    printStack(hostContext);
+                    std::fflush(stderr);
+                }
+                if (g_referenceWatch.stop)
+                    rt->requestFatalStop();
+                return;
+            }
+        }
+    }
+
     bool listContains(const ListNodeOwner &record, uint32_t target)
     {
         if (!inRam(record.owner, 0x28u))
@@ -928,6 +1018,7 @@ namespace
     void hookFree(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         armHardwareWatch();
+        checkReferencedFree(ctx, rt);
         checkBlockArgument("free", ctx);
         if (const uint32_t p = reg(ctx, 4))
         {
@@ -1240,6 +1331,35 @@ void kzWin06WatchInstall(PS2Runtime &runtime)
         g_hardwareWatchAfterVsync = std::strtoull(text, nullptr, 0);
     if (const char *text = std::getenv("KZ_WIN06_VECTOR_NEXT_WATCH"))
         g_vectorNextHeaderWatch = *text && *text != '0';
+    if (const char *text = std::getenv("KZ_WIN06_REF_WATCH"))
+    {
+        unsigned ownerVtable = 0, countOffset = 0, dataOffset = 0, entryVtable = 0;
+        char trailing = '\0';
+        const int parsed =
+            std::sscanf(text, "%x,%x,%x,%x%c", &ownerVtable, &countOffset, &dataOffset, &entryVtable, &trailing);
+        if (parsed != 4 || ownerVtable == 0u || entryVtable == 0u ||
+            ownerVtable >= PS2_RAM_SIZE || entryVtable >= PS2_RAM_SIZE ||
+            countOffset > 0x1000u - 2u * sizeof(uint32_t) ||
+            dataOffset > 0x1000u - sizeof(uint32_t) ||
+            (countOffset & (sizeof(uint32_t) - 1u)) != 0u ||
+            (dataOffset & (sizeof(uint32_t) - 1u)) != 0u)
+        {
+            std::fprintf(stderr,
+                         "[win06] invalid KZ_WIN06_REF_WATCH '%s'; expected aligned hex "
+                         "owner-vtable,count-offset,data-offset,entry-vtable\n",
+                         text);
+        }
+        else
+        {
+            g_referenceWatch.ownerVtable = ownerVtable;
+            g_referenceWatch.countOffset = countOffset;
+            g_referenceWatch.dataOffset = dataOffset;
+            g_referenceWatch.entryVtable = entryVtable;
+            g_referenceWatch.enabled = true;
+            if (const char *stop = std::getenv("KZ_WIN06_REF_STOP"))
+                g_referenceWatch.stop = *stop && *stop != '0';
+        }
+    }
     g_runtime = &runtime;
     g_rdram = runtime.memory().getRDRAM();
     g_startMs = GetTickCount64();
@@ -1314,5 +1434,11 @@ void kzWin06WatchInstall(PS2Runtime &runtime)
             std::fprintf(stderr, " 0x%06x-0x%06x", r.lo, r.hi);
     std::fprintf(stderr, "; timer code 0x%06x-0x%06x expected, first %llu logged\n", kTimerCodeLo, kTimerCodeHi,
                  static_cast<unsigned long long>(g_expectedLimit));
+    if (g_referenceWatch.enabled)
+        std::fprintf(stderr,
+                     "[win06] reference watch owner vtable 0x%08x count +0x%x data +0x%x entry vtable "
+                     "0x%08x%s\n",
+                     g_referenceWatch.ownerVtable, g_referenceWatch.countOffset, g_referenceWatch.dataOffset,
+                     g_referenceWatch.entryVtable, g_referenceWatch.stop ? ", fatal stop enabled" : "");
     std::thread(monitor).detach();
 }

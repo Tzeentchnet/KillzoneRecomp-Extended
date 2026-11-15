@@ -30,6 +30,7 @@ extern "C" int __llvm_profile_write_file(void);
 #include "kz_testing.h"
 #include "kz_win06_watch.h"
 #include "runtime/ps2_host_arena.h"
+#include "ps2x/iop/iop_subsystem.h"
 #include "kz_audio.h"
 #include "kz_sdl_host.h"
 
@@ -405,6 +406,12 @@ int main(int argc, char *argv[])
         // Killzone's allocator owns all RAM from the end of the ELF (0x5913F8) to the top (SetupHeap(end, -1)), and its
         // main stack is 0x100000-0x140000. The runtime's own buffers and interrupt stacks go into the unused kernel area.
         ps2SetRuntimeArena(0x00080000u, 0x000B0000u, 0x000B0000u, 0x00100000u);
+        // The HLE kernel's SIF RPC packet/server descriptors, TLS blocks and boot-mode table (0x31000 bytes) default to
+        // 0x01F00000, inside that heap: once the heap grew past 31 MB, every sound RPC wrote server fields and copied its
+        // send buffer (the PSOUND_R command batch) over live game objects, which surfaced as the checkpoint-reload
+        // freezes and the WIN-06 allocator corruption. 0x20000-0x60000 of the kernel area is unused (zero in late
+        // gameplay RAM images).
+        ps2SetRuntimeHlePools(0x00020000u);
         if (!runtime.loadELF(elf.string()))
         {
             std::cerr << "[kz] failed to load ELF: " << elf.string() << std::endl;
@@ -619,6 +626,21 @@ int main(int argc, char *argv[])
                 std::fwrite(runtime.memory().getRDRAM(), 1, PS2_RAM_SIZE, f);
                 std::fclose(f);
             }
+            // <file>.iop: the emulated IOP's 2 MB RAM (IRX state such as PSOUND's SPU allocation table).
+            if (ps2x::iop::IopSubsystem *iop = runtime.iopSubsystem())
+            {
+                std::vector<uint8_t> iopRam(2u * 1024u * 1024u);
+                if (iop->readMemory(0, iopRam.data(), iopRam.size()))
+                {
+                    if (FILE *f = std::fopen((std::string(dump) + ".iop").c_str(), "wb"))
+                    {
+                        std::fwrite(iopRam.data(), 1, iopRam.size(), f);
+                        std::fclose(f);
+                    }
+                }
+                else
+                    std::cerr << "[kz] KZ_DUMP_RAM: IOP RAM read failed" << std::endl;
+            }
         }
         kzGsDetach();
         ps2SetPadRumbleProvider(nullptr);
@@ -629,12 +651,13 @@ int main(int argc, char *argv[])
         if (runtimeFailure)
             std::rethrow_exception(runtimeFailure);
 
+        const int exitCode = runtime.hasFatalError() ? 1 : 0;
         std::cout.flush();
         std::cerr.flush();
 #ifdef KZ_PGO_GEN
         __llvm_profile_write_file(); // std::_Exit skips the profile runtime's atexit writer (KZ_CLANG_PGO_GEN builds)
 #endif
-        std::_Exit(0);
+        std::_Exit(exitCode);
     }
     catch (const std::exception &e)
     {

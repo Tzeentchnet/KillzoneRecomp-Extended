@@ -227,6 +227,45 @@ image intermittently moved by two native scanlines when a post-AA pass sampled t
   (the SMAA prototype control was also 96 of 96).
 - [ ] Compare against PCSX2 on the same menu to confirm the original image is stable.
 
+## Phase 9: Target designator lower-right HUD text is cut off
+
+The lower-right text in the target designator HUD is cut off when the normal gameplay UI is visible, but appears
+correctly while the player is running. Mission 8 is the test case: the player starts with the designator, and its HUD
+activates from the top of the screen as the mission begins. Wait about two seconds after activation for it to settle
+before comparing frames.
+
+- [x] Reproduce with exact presented-frame and GS-internal captures in Mission 8. Capture matched stationary and
+  running frames after the designator has been steady for at least two seconds, keeping the camera and target as
+  similar as possible.
+  - Matched captures show complete `ANGLE` / `LOCK` / `POWER` text while running and only `GLE` / `CK` / `OWER`
+    after the weapon settles.
+- [x] Measure the intended lower-right text bounds and the clipping/overdraw boundary. Overlay the stationary and
+  running captures to determine whether pixels are clipped, overwritten by another HUD draw, shifted outside a
+  scissor rectangle, or only hidden by alpha blending.
+  - The text quad is `x=369.5..424.1`, `y=335.3..371.3` in native GS coordinates. A settled weapon batch reaches
+    `x=382.1`, overwriting about 12.6 pixels of the text's left edge.
+- [x] Locate the first affected stage. Compare GS-internal and exact back-buffer output, D3D11/D3D12/Vulkan, 1x and
+  auto scaling, crop on/off, and relevant aspect ratios. If the internal frame is already wrong, presentation crop
+  and post-processing are ruled out.
+  - The overlap is already present in GS-internal output and is identical on D3D11, D3D12, Vulkan, and software at
+    1x/4x, with crop enabled/disabled and native 4:3/game 16:9.
+- [x] Record a GS trace spanning designator activation, the settled stationary state, and running. Compare draw
+  order and GS state for the designator and normal HUD: scissor, XYOFFSET, sprite bounds, alpha/test state,
+  framebuffer target, and any normal-UI pass that changes or disappears while running.
+  - The uploaded HUD atlas and full-frame-scissored text draw contain the complete strings. The blended text draw
+    does not write depth; later first-person designator geometry writes color over its left side.
+- [x] Identify the running-state difference. Determine which normal HUD element is suppressed or moved while
+  running and whether that exposes already-rendered designator text or changes the designator's own geometry/state.
+  - The text quad remains fixed. Running shifts a corresponding weapon batch left from `x=303.8..382.1` to
+    `x=262.9..351.5`, exposing the already-rendered text.
+- [x] Compare the same Mission 8 sequence against standalone PCSX2 or original hardware footage to distinguish a
+  game-authored overlap from a port/renderer regression.
+  - An uploader-described original-PS2 Mission 8 playthrough shows the same settled weapon over the text prefixes
+    at 1:02-1:04: <https://www.youtube.com/watch?v=EGgNl75rzhI&t=62s>.
+- [x] Resolve the owning draw/composition boundary without a port-specific workaround.
+  - This is game-authored overlap, not a port regression. No code fix was applied because forcing the full text
+    visible would intentionally diverge from the original composition.
+
 ## Acceptance gates
 
 - [x] Scheduler wake overshoot p95 is below 1 ms and p99 is below 2 ms in matched 60 Hz runs.
