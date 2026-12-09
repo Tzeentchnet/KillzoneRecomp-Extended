@@ -386,6 +386,7 @@ if(BUILD_TESTING)
     kz_add_iso_free_test(kz_spu2_component kzspu2_test)
     kz_add_iso_free_test(kz_vu1_component kzvu_test --no-bench)
     kz_add_iso_free_test(kz_vu0_component kzvu0_test "${KZ_TEST_VU0_CAPTURES}")
+    kz_add_iso_free_test(kz_vu_flags_component kzvu_flags_test)
     kz_add_iso_free_test(kz_gs_component kzgs_test
         --renderer d3d11 --warp --frames 2 --stress-uploads 64
         --out "${KZ_TEST_STATE_DIR}/kzgs/component")
