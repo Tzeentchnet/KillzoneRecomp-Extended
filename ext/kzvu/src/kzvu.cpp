@@ -380,6 +380,15 @@ uint32_t kzvuGetVI(int index)
 	return VU1.VI[index & 31].UL;
 }
 
+// 12-bit architectural status -> microVU's internal status-instance layout: mVUallocSFLAGd() in
+// pcsx2/x86/microVU_Alloc.inl, the exact inverse of the normalization mVUallocSFLAGc() does. Z/S (bits 0-1) go to bits
+// 11-12, U/O/I/D (bits 2-5) to 16-19, ZS/SS (bits 6-7) to 3-4 and US/OS/IS/DS (bits 8-11) to 22-25.
+static inline u32 DenormalizeStatus(u32 status)
+{
+	status &= 0xfffu;
+	return ((status >> 3) & 0x18u) | ((status << 11) & 0x1800u) | ((status << 14) & 0x3cf0000u);
+}
+
 void kzvuSetVI(int index, uint32_t value)
 {
 	index &= 31;
@@ -388,9 +397,16 @@ void kzvuSetVI(int index, uint32_t value)
 	if (index < 16)
 		value &= 0xffff;
 	VU1.VI[index].UL = value;
-	// microVU keeps four pipelined instances of each flag; seed all of them.
+	// microVU keeps four pipelined instances of each flag; seed all of them. The status instances use microVU's
+	// internal layout; the interpreter's copy keeps the architectural 12 bits.
 	if (index == REG_STATUS_FLAG)
-		for (u32& f : VU1.micro_statusflags) f = value;
+	{
+		value &= 0xfff;
+		VU1.VI[index].UL = value;
+		VU1.statusflag = value;
+		const u32 micro = DenormalizeStatus(value);
+		for (u32& f : VU1.micro_statusflags) f = micro;
+	}
 	else if (index == REG_MAC_FLAG)
 		for (u32& f : VU1.micro_macflags) f = value;
 	else if (index == REG_CLIP_FLAG)
@@ -461,7 +477,8 @@ static inline void SeedVu0Flags(VURegs& v0, u32 status, u32 mac, u32 clip, u32 r
 	v0.clipflag = clip;
 	v0.macflag = mac;
 	v0.statusflag = status;
-	const u32 microStatus = ((status >> 3) & 0x18u) | ((status >> 11) & 0x1800u) | ((status >> 14) & 0x3cf0000u);
+	// Not PCSX2's vu0DenormalizeMicroStatus(): it shifts right where mVUallocSFLAGd() shifts left, so only ZS/SS survive.
+	const u32 microStatus = DenormalizeStatus(status);
 	for (u32& f : v0.micro_statusflags) f = microStatus;
 	for (u32& f : v0.micro_macflags) f = mac;
 	for (u32& f : v0.micro_clipflags) f = clip;
