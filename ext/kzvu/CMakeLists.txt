@@ -163,6 +163,13 @@ if(KZVU_BUILD_TEST)
 	target_compile_options(kzvu0_test PRIVATE /utf-8 /W3 /wd4244 /wd4267 /wd4305)
 	target_include_directories(kzvu0_test PRIVATE "${PS2X}/include" "${PS2X}/include/runtime" "${PS2X}/src/lib/vu")
 
+	# Status/Q/P register writes followed by a micro-program read (VU0 and VU1), synthetic programs only.
+	add_executable(kzvu_flags_test "${KZVU_ROOT}/test/kzvu_flags_test.cpp")
+	target_link_libraries(kzvu_flags_test PRIVATE kzvu)
+	target_compile_features(kzvu_flags_test PRIVATE cxx_std_20)
+	target_compile_definitions(kzvu_flags_test PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+	target_compile_options(kzvu_flags_test PRIVATE /utf-8 /W3)
+
 	# Link check: kzvu + kzgs in one executable, in both library orders. Fails to link on any duplicate symbol.
 	if(EXISTS "${KZVU_KZGS_LIB}")
 		foreach(_order ab ba)
