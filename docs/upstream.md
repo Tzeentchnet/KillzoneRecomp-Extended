@@ -13,7 +13,7 @@ scheduler-pacing and GPU-profiling review was also completed that day. The basel
 - PCSX2 `master` at
   [`0ab00c49b157be667a8a2f0bf4cda83f75a9198e`](https://github.com/PCSX2/pcsx2/commit/0ab00c49b157be667a8a2f0bf4cda83f75a9198e).
 - The locked local PS2Recomp revision
-  [`e258226a0d9017dc1192a32f0687bf088fc46208`](https://github.com/Tzeentchnet/PS2Recomp/commit/e258226a0d9017dc1192a32f0687bf088fc46208),
+  [`6f83eedf323d7ef2d1f896696e7570c81ddb7627`](https://github.com/Tzeentchnet/PS2Recomp/commit/6f83eedf323d7ef2d1f896696e7570c81ddb7627),
   published on `sync/upstream-2026-12-22`.
 - The locked local PCSX2 revision
   [`36d56158a211cd7b1a58a035d0905c7b96bd0be6`](https://github.com/Tzeentchnet/pcsx2/commit/36d56158a211cd7b1a58a035d0905c7b96bd0be6), published on the

@@ -8035,7 +8035,7 @@ index d467c4b..c1466e2 100644
          int ret = -1;                             // Default error
  
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
-index 44eaef4..0579a42 100644
+index 44eaef4..3f5269a 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
 @@ -1,6 +1,10 @@
@@ -8641,7 +8641,7 @@ index 44eaef4..0579a42 100644
      }
  
      void sceMpegClearRefBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-@@ -2000,7 +2288,14 @@ namespace ps2_stubs
+@@ -2000,13 +2288,24 @@ namespace ps2_stubs
  
          {
              std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
@@ -8657,7 +8657,17 @@ index 44eaef4..0579a42 100644
          }
  
          const uint32_t puVar4 = uVar3 + 0x108u;
-@@ -2076,167 +2371,244 @@ namespace ps2_stubs
+         const uint32_t innerSize = static_cast<uint32_t>(iVar2_signed) - 0x118u;
+ 
+         mpegGuestWrite32(rdram, param_1 + 0x40, uVar3);
++        // The first word of the work area is libmpeg's end flag (see publishMpegEndFlag). The work area is heap memory,
++        // so without this a game that reads the flag itself can find leftover data there and end the movie before its
++        // first picture (Killzone's level cutscenes).
++        mpegGuestWrite32(rdram, uVar3, 0u);
+ 
+         const uint32_t a1_init = uVar3 + 0x118u;
+         mpegGuestWrite32(rdram, puVar4 + 0x0, a1_init);
+@@ -2076,167 +2375,244 @@ namespace ps2_stubs
          setReturnU32(ctx, 0u);
      }
  
@@ -9032,7 +9042,7 @@ index 44eaef4..0579a42 100644
      }
  
      void sceMpegDispCenterOffX(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-@@ -2280,6 +2652,135 @@ namespace ps2_stubs
+@@ -2280,6 +2656,135 @@ namespace ps2_stubs
          setReturnU32(ctx, getPlaybackState(mpegAddr).decodeMode);
      }
  
@@ -9168,7 +9178,7 @@ index 44eaef4..0579a42 100644
      void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
      {
          const uint32_t mpegAddr = getRegU32(ctx, 4);
-@@ -2287,11 +2788,25 @@ namespace ps2_stubs
+@@ -2287,11 +2792,25 @@ namespace ps2_stubs
          uint32_t width = kStubMovieWidth;
          uint32_t height = kStubMovieHeight;
          uint32_t frameCount = 0u;
@@ -9196,7 +9206,7 @@ index 44eaef4..0579a42 100644
              if (playback.decodedFrames.empty() &&
                  !g_mpeg_stub_state.currentCdStreamEofSeen &&
                  !playback.streamEnded &&
-@@ -2307,7 +2822,42 @@ namespace ps2_stubs
+@@ -2307,7 +2826,42 @@ namespace ps2_stubs
                      });
                      ++g_mpeg_stub_state.getPictureWaitTraceCount;
                  }
@@ -9239,7 +9249,7 @@ index 44eaef4..0579a42 100644
                  runtime->eeScheduler().waitExternal(
                      EeWaitReason::Mpeg,
                      kMpegPictureWaitType,
-@@ -2322,6 +2872,32 @@ namespace ps2_stubs
+@@ -2322,6 +2876,32 @@ namespace ps2_stubs
                      });
              }
  
@@ -9272,7 +9282,7 @@ index 44eaef4..0579a42 100644
              if (!playback.decodedFrames.empty())
              {
                  const uint64_t currentTick = runtime->eeScheduler().currentVSyncTick();
-@@ -2344,6 +2920,8 @@ namespace ps2_stubs
+@@ -2344,6 +2924,8 @@ namespace ps2_stubs
                  if (currentTickQ32 < presentationTargetQ32)
                  {
                      const uint64_t eligibleTick = (presentationTargetQ32 + kPictureClockOne - 1u) >> 32u;
@@ -9281,7 +9291,7 @@ index 44eaef4..0579a42 100644
                      lock.unlock();
                      runtime->eeScheduler().waitVSync(
                          eligibleTick - 1u,
-@@ -2358,17 +2936,28 @@ namespace ps2_stubs
+@@ -2358,17 +2940,28 @@ namespace ps2_stubs
                          });
                  }
  
@@ -9314,7 +9324,7 @@ index 44eaef4..0579a42 100644
                  if (g_mpeg_stub_state.pictureTraceCount < 32u)
                  {
                      PS2_IF_AGRESSIVE_LOGS({
-@@ -2386,6 +2975,10 @@ namespace ps2_stubs
+@@ -2386,6 +2979,10 @@ namespace ps2_stubs
                  width = playback.width;
                  height = playback.height;
                  frameCount = playback.picturesServed;
@@ -9325,7 +9335,7 @@ index 44eaef4..0579a42 100644
              }
          }
  
-@@ -2406,9 +2999,9 @@ namespace ps2_stubs
+@@ -2406,9 +3003,9 @@ namespace ps2_stubs
              }
          }
  
@@ -9337,7 +9347,7 @@ index 44eaef4..0579a42 100644
          }
          else if (frameCount == 0u)
          {
-@@ -2418,6 +3011,40 @@ namespace ps2_stubs
+@@ -2418,6 +3015,40 @@ namespace ps2_stubs
          setReturnS32(ctx, 0);
      }
  
@@ -9378,7 +9388,7 @@ index 44eaef4..0579a42 100644
      void sceMpegGetPictureRAW8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
      {
          TODO_NAMED("sceMpegGetPictureRAW8", rdram, ctx, runtime);
-@@ -2455,28 +3082,16 @@ namespace ps2_stubs
+@@ -2455,28 +3086,16 @@ namespace ps2_stubs
          std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
          g_mpeg_stub_state.initialized = true;
          MpegPlaybackState &playback = getPlaybackState(mpegAddr);
@@ -9411,7 +9421,7 @@ index 44eaef4..0579a42 100644
                            << " seqEnd=" << playback.sawSequenceEnd
                            << " streamEnded=" << playback.streamEnded
                            << " presentationComplete=" << presentationComplete
-@@ -2486,7 +3101,7 @@ namespace ps2_stubs
+@@ -2486,7 +3105,7 @@ namespace ps2_stubs
              ++g_mpeg_stub_state.isEndTraceCount;
          }
  
@@ -9420,7 +9430,7 @@ index 44eaef4..0579a42 100644
      }
  
      void sceMpegIsRefBuffEmpty(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-@@ -2507,7 +3122,15 @@ namespace ps2_stubs
+@@ -2507,7 +3126,15 @@ namespace ps2_stubs
              std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
              MpegPlaybackState &playback = getPlaybackState(param_1);
              MpegPlaybackState resetState = makeFreshPlaybackStatePreservingConfig(playback);
@@ -17632,7 +17642,7 @@ index 86e5e3f..3b7c812 100644
              std::error_code removeError;
              std::filesystem::remove(elfPath, removeError);
 diff --git a/ps2xTest/src/ps2_runtime_expansion_tests.cpp b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
-index 4772f3f..857c54c 100644
+index 4772f3f..4c86c5b 100644
 --- a/ps2xTest/src/ps2_runtime_expansion_tests.cpp
 +++ b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
 @@ -184,6 +184,8 @@ namespace
@@ -17696,7 +17706,47 @@ index 4772f3f..857c54c 100644
              const uint32_t audioPacketSize = writePesPacket(kAudioPacketAddr, 0xBDu, audioPayload);
  
              gMpegStreamCallbackCount.store(0u, std::memory_order_release);
-@@ -811,6 +842,40 @@ void register_ps2_runtime_expansion_tests()
+@@ -746,6 +777,39 @@ void register_ps2_runtime_expansion_tests()
+             runtime.requestStop();
+         });
+ 
++        tc.Run("sceMpegCreate clears a stale end flag in a reused work area", [](TestCase &t)
++        {
++            PS2Runtime runtime;
++            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
++            ps2_stubs::resetMpegStubState();
++
++            // The first word of the work area is libmpeg's end flag, which a game may read without calling sceMpegIsEnd.
++            // Games pass heap memory, so it holds whatever the previous owner left there.
++            constexpr uint32_t kMpegAddr = 0x00123000u;
++            constexpr uint32_t kWorkAddr = 0x00130001u; // unaligned: libmpeg rounds it up to a word
++            constexpr uint32_t kWorkSize = 0x2000u;
++            constexpr uint32_t kAlignedWorkAddr = 0x00130004u;
++            std::memset(rdram.data() + kWorkAddr, 0xA5, kWorkSize);
++
++            R5900Context ctx{};
++            setRegU32(ctx, 4, kMpegAddr);
++            setRegU32(ctx, 5, kWorkAddr);
++            setRegU32(ctx, 6, kWorkSize);
++            ps2_stubs::sceMpegCreate(rdram.data(), &ctx, &runtime);
++            t.IsTrue(::getRegU32(&ctx, 2) != 0u, "sceMpegCreate should accept the work area");
++
++            uint32_t inner = 0u;
++            uint32_t endFlag = ~0u;
++            std::memcpy(&inner, rdram.data() + kMpegAddr + 0x40u, sizeof(inner));
++            std::memcpy(&endFlag, rdram.data() + kAlignedWorkAddr, sizeof(endFlag));
++            t.Equals(inner, kAlignedWorkAddr, "the handle should point at the aligned work area");
++            t.Equals(endFlag, 0u, "a newly created movie must not read as already ended");
++            t.Equals(static_cast<uint32_t>(rdram[kWorkAddr]), 0xA5u,
++                     "bytes before the aligned work area should be left alone");
++
++            runtime.requestStop();
++        });
++
+         tc.Run("sceMpegGetPicture blocks as a typed scheduler wait and resumes on EOF", [](TestCase &t)
+         {
+             PS2Runtime runtime;
+@@ -811,6 +875,40 @@ void register_ps2_runtime_expansion_tests()
                       "only the injected decoder frame should be counted as served");
          });
  
@@ -17737,7 +17787,7 @@ index 4772f3f..857c54c 100644
          tc.Run("sceSdRemote isolates voice transfers from block streaming state", [](TestCase &t)
          {
              std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
-@@ -1107,6 +1172,7 @@ void register_ps2_runtime_expansion_tests()
+@@ -1107,6 +1205,7 @@ void register_ps2_runtime_expansion_tests()
                  callbackTop = top;
                  callbackItop = itop;
                  ++callbackCount;

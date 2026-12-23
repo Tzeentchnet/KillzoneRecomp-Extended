@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-22",
+  "generated_at": "2026-12-23",
   "project": {
     "repository": "https://github.com/Tzeentchnet/KillzoneRecomp-Extended.git",
     "audited_baseline": "8dcb545d72ea3542023f4f5bcab00ef4240c05c7",
@@ -10,12 +10,12 @@
     "repository_path": "ext/PS2Recomp",
     "patch_directory": "patches/ps2recomp",
     "base_commit": "75d729ce40d7eed9649fd4bb05628dee520f3d0c",
-    "target_commit": "e258226a0d9017dc1192a32f0687bf088fc46208",
-    "target_tree": "7ee5669fec01050e20170a70aafa76a220c6a405",
+    "target_commit": "6f83eedf323d7ef2d1f896696e7570c81ddb7627",
+    "target_tree": "5dd2caaae2aa8ababd6de7b3dd70acb333db072d",
     "canonical_patch": {
       "path": "patches/ps2recomp/combined.lock.diff",
       "changed_paths": 105,
-      "sha256": "e495cd7d8b604278e7a0049f9d5b1c537bb19439120d696efd4d80d4f499e048"
+      "sha256": "4d638b20a88d6b612a5d36c813b2f6ee9be8bbed9713132dae05742392412d1f"
     },
     "patches": [
       {
@@ -209,7 +209,7 @@
       "id": "ps2recomp",
       "kind": "git-submodule",
       "source_url": "https://github.com/Tzeentchnet/PS2Recomp.git",
-      "revision": "e258226a0d9017dc1192a32f0687bf088fc46208",
+      "revision": "6f83eedf323d7ef2d1f896696e7570c81ddb7627",
       "publication_status": "published",
       "license": "GPL-3.0-only",
       "redistribution": "Copyleft; distribute corresponding source and notices.",
