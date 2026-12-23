@@ -1242,7 +1242,7 @@ index 3d80897..4c4d63f 100644
          }
  
 diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
-index e5f63a9..d93fd19 100644
+index e5f63a9..250004e 100644
 --- a/ps2xIOP/src/emulator/iop_emulator.cpp
 +++ b/ps2xIOP/src/emulator/iop_emulator.cpp
 @@ -1,3 +1,4 @@
@@ -1594,7 +1594,21 @@ index e5f63a9..d93fd19 100644
          ModuleLoadResult loadImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize)
          {
              ModuleLoadResult result{true, -1, -1};
-@@ -700,6 +920,7 @@ namespace ps2x::iop::detail
+@@ -628,6 +848,13 @@ namespace ps2x::iop::detail
+             if (args)
+                 freeAllocation(args);
+             module.resident = startResult == 0u || startResult == 2u;
++            if ((startResult & 3u) == 1u) // MODULE_NO_RESIDENT_END
++            {
++                // The failed module may not have been able to delete threads it had already started (DeleteThread
++                // refuses live threads); left alone they would keep running and starve lower-priority ones.
++                kernel.terminateThreadsInRange(module.base, module.size);
++                kernel.cleanupDeadThreads();
++            }
+             result.moduleId = module.id;
+             result.startResult = static_cast<int32_t>(startResult);
+             modules[module.id] = std::move(module);
+@@ -700,6 +927,7 @@ namespace ps2x::iop::detail
          uint32_t nextModuleId = 1;
          uint32_t moduleCursor = kModuleLoadBase;
          uint64_t totalCycles = 0;
@@ -1602,7 +1616,7 @@ index e5f63a9..d93fd19 100644
          uint64_t totalInstructions = 0;
          uint64_t eeCycleCarry = 0;
          CpuState *activeCpu = nullptr;
-@@ -721,21 +942,25 @@ namespace ps2x::iop::detail
+@@ -721,21 +949,25 @@ namespace ps2x::iop::detail
  
      void IopEmulator::reset()
      {
@@ -1628,7 +1642,7 @@ index e5f63a9..d93fd19 100644
          return m_impl->stopModule(moduleId, result);
      }
  
-@@ -748,9 +973,10 @@ namespace ps2x::iop::detail
+@@ -748,9 +980,10 @@ namespace ps2x::iop::detail
              m_impl->runCycles(iopCycles);
      }
  
@@ -1641,7 +1655,7 @@ index e5f63a9..d93fd19 100644
      }
  
      bool IopEmulator::hasRpcServer(uint32_t sid) const noexcept
-@@ -760,16 +986,19 @@ namespace ps2x::iop::detail
+@@ -760,16 +993,19 @@ namespace ps2x::iop::detail
  
      void IopEmulator::onSifTransfer(const SifTransfer &transfer)
      {
@@ -1661,7 +1675,7 @@ index e5f63a9..d93fd19 100644
          return m_impl->memory.freeAllocation(address);
      }
  
-@@ -781,12 +1010,14 @@ namespace ps2x::iop::detail
+@@ -781,12 +1017,14 @@ namespace ps2x::iop::detail
  
      bool IopEmulator::writeMemory(uint32_t address, const void *source, size_t size)
      {
@@ -2564,6 +2578,127 @@ index b498155..6a1952e 100644
 +        stats.eeMaxWaitNs = m_impl->eeMaxWaitNs.load(std::memory_order_relaxed);
 +        return stats;
 +    }
+ }
+diff --git a/ps2xIOP/tests/iop_emulator_tests.cpp b/ps2xIOP/tests/iop_emulator_tests.cpp
+index 44c2494..2cf5b20 100644
+--- a/ps2xIOP/tests/iop_emulator_tests.cpp
++++ b/ps2xIOP/tests/iop_emulator_tests.cpp
+@@ -883,6 +883,97 @@ namespace
+         std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+     }
+ 
++    // Start routine: CreateThread, StartThread, DeleteThread while the thread is still ready, then fail with
++    // MODULE_NO_RESIDENT_END. The thread itself never blocks. Killzone's USBD.IRX does this without USB hardware.
++    void writeFailedStartIrx(TestHost &host, uint32_t address)
++    {
++        constexpr uint32_t codeOffset = 0x100u;
++        constexpr uint32_t loadAddress = 0x00010000u;
++        constexpr uint32_t importTableOffset = 0x60u;
++        constexpr uint32_t descriptorOffset = 0x100u;
++        constexpr uint32_t threadOffset = 0x120u;
++        const auto callImport = [](uint32_t index)
++        {
++            const uint32_t stub = loadAddress + importTableOffset + 20u + index * 8u;
++            return 0x0C000000u | ((stub >> 2u) & 0x03FFFFFFu);
++        };
++
++        ElfHeader header{};
++        header.ident[0] = 0x7Fu;
++        header.ident[1] = 'E';
++        header.ident[2] = 'L';
++        header.ident[3] = 'F';
++        header.ident[4] = 1u;
++        header.ident[5] = 1u;
++        header.ident[6] = 1u;
++        header.type = 2u;
++        header.machine = 8u;
++        header.version = 1u;
++        header.entry = loadAddress;
++        header.phoff = sizeof(ElfHeader);
++        header.ehsize = sizeof(ElfHeader);
++        header.phentsize = sizeof(ProgramHeader);
++        header.phnum = 1u;
++
++        const uint32_t code[] = {
++            0x27BDFFE0u,    // addiu sp, sp, -0x20
++            0xAFBF001Cu,    // sw    ra, 0x1c(sp)
++            0x3C040001u,    // lui   a0, 1
++            callImport(0u), // jal   CreateThread
++            0x34840100u,    // ori   a0, a0, 0x100 (descriptor)
++            0xAFA20018u,    // sw    v0, 0x18(sp)
++            0x00402021u,    // addu  a0, v0, zero
++            callImport(1u), // jal   StartThread
++            0x00002821u,    // addu  a1, zero, zero
++            0x8FA40018u,    // lw    a0, 0x18(sp)
++            callImport(2u), // jal   DeleteThread
++            0x00000000u,    // nop
++            0x8FBF001Cu,    // lw    ra, 0x1c(sp)
++            0x24020001u,    // addiu v0, zero, 1 (MODULE_NO_RESIDENT_END)
++            0x03E00008u,    // jr    ra
++            0x27BD0020u,    // addiu sp, sp, 0x20
++        };
++        const uint32_t importTable[] = {
++            0x41E00000u, // IRX import magic
++            0x00000000u,
++            0x00000101u,
++            0x61626874u, // "thba"
++            0x00006573u, // "se"
++            0x03E00008u, // jr ra
++            0x24000004u, // CreateThread
++            0x03E00008u,
++            0x24000006u, // StartThread
++            0x03E00008u,
++            0x24000005u, // DeleteThread
++            0x00000000u,
++            0x00000000u,
++        };
++        const uint32_t descriptor[] = {0x02000000u, 0u, loadAddress + threadOffset, 0x800u, 30u};
++        const uint32_t thread[] = {
++            0x1000FFFFu, // b     .
++            0x00000000u, // nop
++        };
++
++        ProgramHeader program{};
++        program.type = 1u;
++        program.offset = codeOffset;
++        program.vaddr = loadAddress;
++        program.paddr = loadAddress;
++        program.filesz = 0x140u;
++        program.memsz = 0x140u;
++        program.flags = 7u;
++        program.align = 4u;
++
++        uint8_t *const image = host.guest.data() + address;
++        std::memset(image, 0, codeOffset + program.filesz);
++        std::memcpy(image, &header, sizeof(header));
++        std::memcpy(image + sizeof(header), &program, sizeof(program));
++        std::memcpy(image + codeOffset, code, sizeof(code));
++        std::memcpy(image + codeOffset + importTableOffset, importTable, sizeof(importTable));
++        std::memcpy(image + codeOffset + descriptorOffset, descriptor, sizeof(descriptor));
++        std::memcpy(image + codeOffset + threadOffset, thread, sizeof(thread));
++    }
++
+     bool expect(bool value, const char *message)
+     {
+         if (!value)
+@@ -1142,6 +1233,18 @@ int main()
+     if (!expect(!emittedUnhandledSeek,
+                 "sceCdSeek still emitted an unhandled IOP import")) return 1;
+ 
++    iop.reset();
++    writeFailedStartIrx(host, 0x100u);
++    const ModuleLoadResult failedStart = iop.loadModuleBuffer(0x100u);
++    if (!expect(failedStart.handled && failedStart.startResult == 1,
++                "Failing IRX did not report MODULE_NO_RESIDENT_END")) return 1;
++    if (!expect(iop.debugSnapshot().emulatorThreads == 0u,
++                "A module that failed to start left its threads behind")) return 1;
++    const uint64_t failedStartInstructions = iop.debugSnapshot().emulatorInstructions;
++    iop.runEeCycles(65536u);
++    if (!expect(iop.debugSnapshot().emulatorInstructions == failedStartInstructions,
++                "A thread of a module that failed to start kept running")) return 1;
++
+     std::cout << "ps2xIOP emulator smoke tests passed\n";
+     return 0;
  }
 diff --git a/ps2xIOP/tests/iop_import_tests.cpp b/ps2xIOP/tests/iop_import_tests.cpp
 index 3035618..d6c4e01 100644
