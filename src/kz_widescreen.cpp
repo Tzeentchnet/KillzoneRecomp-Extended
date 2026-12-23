@@ -36,6 +36,9 @@
 //   is changed, so cutscene cameras keep their framing. Weapon: f12 of the weapon's 0x16E2D8 call. Both are scaled in
 //   tangent space, tan(fov'/2) = tan(fov/2) * s, so the zoom levels (which lower the camera's fov) keep their
 //   magnification relative to the new unzoomed view and the transitions stay smooth.
+//   Model detail: 0x1C1960 also passes camera +0x70 to 0x1C2168 (f12 fov), which sets the scale the LOD selectors divide
+//   distances by to k * tan(75/2) / tan(fov/2). With a wider view every model switched to its low-detail version closer
+//   to the player, so that call gets the game's own value back. KZ_FOV_LOD=0: leave it widened (A/B runs).
 namespace
 {
     constexpr uint32_t kRamMask = 0x01FFFFFFu;
@@ -86,6 +89,10 @@ namespace
     // Field of view: tangent scale factors (1 = the game's own), set from the settings.
     std::atomic<float> g_fovScale{1.0f};
     std::atomic<float> g_weaponFovScale{1.0f};
+    bool g_fovLod = true;
+    bool g_fovLodLogged = false;
+    float g_changedFov = 0.0f; // camera fov written by world(), 0 while no camera is changed
+    float g_originalFov = 0.0f;
     uint32_t g_pendCamFovOn = 0; // the pending camera also has its fov (+0x70) changed
     float g_pendCamFov = 0.0f;
     uint32_t g_pendViewWindow = 0;
@@ -109,7 +116,7 @@ namespace
         return deg ? r * 180.0f / kPi : r;
     }
 
-    PS2Runtime::RecompiledFunction g_origViewBuild = nullptr, g_origWorld = nullptr, g_origViewmodel = nullptr, g_origFrustum = nullptr, g_origOrtho = nullptr, g_origKick = nullptr, g_origText = nullptr, g_origLimiter = nullptr, g_origRect = nullptr;
+    PS2Runtime::RecompiledFunction g_origViewBuild = nullptr, g_origWorld = nullptr, g_origViewmodel = nullptr, g_origFrustum = nullptr, g_origOrtho = nullptr, g_origKick = nullptr, g_origText = nullptr, g_origLimiter = nullptr, g_origRect = nullptr, g_origLodScale = nullptr;
 
     uint32_t rd32(const uint8_t *rdram, uint32_t a)
     {
@@ -404,6 +411,7 @@ namespace
                 wrF(rdram, g_pendCam + 0x70, g_pendCamFov);
             g_pendCam = 0;
             g_pendCamFovOn = 0;
+            g_changedFov = 0.0f;
         }
         if (g_pendScale)
         {
@@ -459,7 +467,9 @@ namespace
                 {
                     if (!widened)
                         saved = rdF(rdram, cam + 0x74);
-                    wrF(rdram, cam + 0x70, scaleFov(savedFov, s));
+                    g_originalFov = savedFov;
+                    g_changedFov = scaleFov(savedFov, s);
+                    wrF(rdram, cam + 0x70, g_changedFov);
                     fovChanged = true;
                 }
             }
@@ -473,7 +483,10 @@ namespace
             {
                 wrF(rdram, cam + 0x74, saved);
                 if (fovChanged)
+                {
                     wrF(rdram, cam + 0x70, savedFov);
+                    g_changedFov = 0.0f;
+                }
             }
             else // the guest yielded inside, or the sky passes after it still need it: the camera stays changed until the next flush
             {
@@ -485,6 +498,27 @@ namespace
                 logEv("world-yield", ctx->pc, 1.0f);
             }
         }
+    }
+
+    // The fov the LOD scale is computed from: the game's own while world() has the camera changed, any other value as is.
+    float lodFov(float requested, float changed, float original)
+    {
+        return changed > 0.0f && requested == changed ? original : requested;
+    }
+
+    void lodScale(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kzAddrs().lodScale)
+        {
+            const float before = ctx->f[12];
+            ctx->f[12] = lodFov(before, g_changedFov, g_originalFov);
+            if (ctx->f[12] != before && !g_fovLodLogged)
+            {
+                g_fovLodLogged = true;
+                std::printf("[kz] model detail: computed for the original field of view (%.2f, not %.2f)\n", ctx->f[12], before);
+            }
+        }
+        g_origLodScale(rdram, ctx, rt);
     }
 
     void viewBuild(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
@@ -831,6 +865,10 @@ int kzWideSelfTest()
     check(near(scaleFov(56.25f, 1.0f), 56.25f, 0.00001f) &&
               near(scaleFov(zoomRadians, 1.0f), zoomRadians, 0.00001f),
           "unit FOV scale is a no-op");
+    const float widened = scaleFov(56.25f, worldScale);
+    check(lodFov(widened, widened, 56.25f) == 56.25f, "model detail uses the original FOV while the camera is widened");
+    check(lodFov(75.0f, widened, 56.25f) == 75.0f && lodFov(56.25f, 0.0f, 0.0f) == 56.25f,
+          "model detail keeps every other FOV");
     check(jitterPhaseCount(1280, 1920) == 18 && jitterPhaseCount(1920, 1920) == 8,
           "FSR 3 jitter phase count");
     check(near(halton(1, 2) - 0.5f, 0.0f, 0.00001f) &&
@@ -984,6 +1022,9 @@ void kzWideInstall(PS2Runtime &runtime, bool temporalDiagnostics)
               hook(runtime, a.frustum, &frustum, g_origFrustum) && hook(runtime, a.ortho, &ortho, g_origOrtho) &&
               hook(runtime, a.kick, &kick, g_origKick) && hook(runtime, a.frameLimiter, &limiter, g_origLimiter) &&
               hook(runtime, a.text, &text, g_origText) && hook(runtime, a.rect, &rect, g_origRect);
+    g_fovLod = !(std::getenv("KZ_FOV_LOD") && std::getenv("KZ_FOV_LOD")[0] == '0');
+    if (g_fovLod && g_fovScale.load(std::memory_order_relaxed) != 1.0f)
+        ok = hook(runtime, a.lodScale, &lodScale, g_origLodScale) && ok;
     if (g_log || g_temporalDiagnostics)
         ok = hook(runtime, a.viewBuild, &viewBuild, g_origViewBuild) && ok;
     if (g_log)

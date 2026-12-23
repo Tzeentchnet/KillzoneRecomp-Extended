@@ -82,7 +82,7 @@ struct KzAddrs
     uint32_t lensBlur;
     uint32_t postRender;
     uint32_t zoneParams;
-    uint32_t lodScale;
+    uint32_t lodScale;          // (f12 fov, a0 game): model LOD distance scale (kz_widescreen.cpp)
 
     // ---- ultrawide (kz_widescreen.cpp) and text (kz_prompts.cpp)
     uint32_t world;             // renders the 3D world for one view slot
