@@ -1,0 +1,41 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Killzone",
+  "wikidata": "Q1129775",
+  "system": "PS2",
+  "type": "recomp",
+  "original": [
+    {
+      "region": "USA",
+      "serial": "SCUS-97402"
+    },
+    {
+      "region": "Europe",
+      "serial": "SCES-52893"
+    },
+    {
+      "region": "Europe",
+      "serial": "SCES-52004"
+    }
+  ],
+  "project": "Killzone Recomp Extended",
+  "status": "in-progress",
+  "targets": [
+    "Windows"
+  ],
+  "toolchain": "Ps2recomp",
+  "approach": "Static recompilation with PCSX2-derived GS, microVU, IPU, and SPU2 components",
+  "maintainers": [
+    {
+      "name": "Tzeentchnet",
+      "link": "https://github.com/Tzeentchnet"
+    }
+  ],
+  "links": [
+    {
+      "label": "Original project",
+      "url": "https://github.com/drakolordx7/KillzoneRecomp"
+    }
+  ],
+  "notes": "The Windows x64 test build supports boot, movies, menus, profile creation, campaign gameplay, save/load, mouse and keyboard, controllers, and high-refresh timing. Multiplayer is not implemented, and intermittent audio dropouts remain under investigation."
+}
