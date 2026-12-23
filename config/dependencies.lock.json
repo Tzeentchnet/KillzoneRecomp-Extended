@@ -10,12 +10,12 @@
     "repository_path": "ext/PS2Recomp",
     "patch_directory": "patches/ps2recomp",
     "base_commit": "75d729ce40d7eed9649fd4bb05628dee520f3d0c",
-    "target_commit": "e353832c8275eab0261d6165c4db51b0ee7ccadb",
-    "target_tree": "01a9e3ab2d37d900bd6d1593b36061a6ce9acd4f",
+    "target_commit": "fba980b6af31b5e15f961f72e1ff2394d6cece7d",
+    "target_tree": "0f9de1127e144fdb2dd22ad5dc06564fe718ecf3",
     "canonical_patch": {
       "path": "patches/ps2recomp/combined.lock.diff",
-      "changed_paths": 90,
-      "sha256": "1e8778adc395dca94437c64e14f153fca0b04eebb128cbdafb8fc830ace55843"
+      "changed_paths": 104,
+      "sha256": "adfa031fa9f13a1cd23403a1b7e1a6f8f75985303c8d927568383bc4ff2a0d2c"
     },
     "patches": [
       {
@@ -209,11 +209,11 @@
       "id": "ps2recomp",
       "kind": "git-submodule",
       "source_url": "https://github.com/Tzeentchnet/PS2Recomp.git",
-      "revision": "e353832c8275eab0261d6165c4db51b0ee7ccadb",
-      "publication_status": "published",
+      "revision": "fba980b6af31b5e15f961f72e1ff2394d6cece7d",
+      "publication_status": "unpublished",
       "license": "GPL-3.0-only",
       "redistribution": "Copyleft; distribute corresponding source and notices.",
-      "acquisition": "Fetch the exact revision from the source URL; it is published on branch test/recommended-adaptations-2026-11-11.",
+      "acquisition": "Play-test only: this revision is on the local branch sync/upstream-2026-12-22 and has not been published.",
       "local": {
         "path": "ext/PS2Recomp",
         "required_in_strict": true,

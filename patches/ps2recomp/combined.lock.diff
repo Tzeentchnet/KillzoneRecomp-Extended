@@ -1,3 +1,88 @@
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index eb363c8..384e73b 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -30,7 +30,7 @@ jobs:
+             export CC=clang
+             export CXX=clang++
+           fi
+-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-msse4.1 -DCMAKE_CXX_FLAGS=-msse4.1
++          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+ 
+       - name: Build
+         run: cmake --build build --config Release
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c7c7af5..6749307 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -79,6 +79,13 @@ if(PS2X_IS_ARM_TARGET)
+     endif()
+ endif()
+ 
++# The runtime and recompiler use SSE4.1 intrinsics (e.g. _mm_extract_epi64).
++# MSVC accepts them as is; GCC and Clang need the target enabled, or the build
++# fails with "inlining failed ... target specific option mismatch".
++if(NOT PS2X_IS_ARM_TARGET AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
++    add_compile_options(-msse4.1)
++endif()
++
+ if(PS2X_BUILD_RECOMP)
+     add_subdirectory("ps2xRecomp")
+ endif()
+diff --git a/README.md b/README.md
+index 469b279..0f0a8ba 100644
+--- a/README.md
++++ b/README.md
+@@ -79,7 +79,7 @@ Fallback workflow for quick local experiments or ELFs with debug symbol :
+ ./ps2_analyzer your_game.elf config.toml
+ ```
+ 
+-See the [Ghidra Workflow](ps2xAnalyzer/Readme.md#3-ghidra-integration-for-retail-and-stripped-games-preferred) for ghdira instructions.
++See the [Ghidra Workflow](ps2xAnalyzer/Readme.md#3-ghidra-integration-for-retail-and-stripped-games-preferred) for ghidra instructions.
+ 
+ Then build generated output and link with `ps2xRuntime`.
+ 
+@@ -161,6 +161,33 @@ Use Game Override modules when:
+ 5. Move per-game hacks into game overrides keyed by ELF metadata.
+ 6. Re-test from cold boot after each batch.
+ 
++### Describing Your Game Project
++
++A game project built with PS2Recomp can describe itself in a `.recomp.json` file at the root of its repository. Lists of recomp and decomp projects, such as [recomp.board](https://recomp.fyi), read that file instead of guessing the game, system and status from the README.
++
++> [!NOTE]
++> This file is optional: PS2Recomp does not read it and works the same without it. `.recomp.json` and recomp.board are third-party projects; the PS2Recomp developers have no ties to them.
++
++Starter file:
++
++```json
++{
++  "$schema": "https://recomp.fyi/schema/v1.json",
++  "game": "<title as it shipped>",
++  "system": "PS2",
++  "type": "recomp",
++  "toolchain": "PS2Recomp",
++  "status": "in-progress",
++  "original": { "region": "USA", "serial": "SLUS-20312" }
++}
++```
++
++* `original` is the release a user must own. On retail discs the ELF is named after the serial (`SLUS_203.12` is `SLUS-20312`), and the prefix gives the region: `SLUS`/`SCUS` USA, `SLES`/`SCES` Europe, `SLPS`/`SLPM`/`SCPS` Japan.
++* `status` is one of `exploring`, `in-progress`, `playable`, `released`, `complete`, `paused`. Edit it when the project moves on: a stale status is worse than none.
++* Never put a game file, or a link to one, in the file.
++
++Other fields (Wikidata item, target platforms, maintainers, links, what help is wanted) and the JSON Schema are in the [specification](https://recomp.fyi/spec).
++
+ ### Limitations
+  
+ * Performance is very bad for VU and GS
+@@ -172,4 +199,4 @@ Use Game Override modules when:
+ * Uses ELFIO for ELF parsing
+ * Uses toml11 for TOML parsing
+ * Uses fmt for string formatting
+-* Reference for runtime PCSX2
+\ No newline at end of file
++* Reference for runtime PCSX2
 diff --git a/ps2xIOP/include/ps2x/iop/iop_host_spu2.h b/ps2xIOP/include/ps2x/iop/iop_host_spu2.h
 new file mode 100644
 index 0000000..598cab6
@@ -128,10 +213,10 @@ index 68fec81..939901f 100644
          class Impl;
          std::unique_ptr<Impl> m_impl;
 diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
-index 4832d8f..57e79fb 100644
+index 4832d8f..82e24af 100644
 --- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
 +++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
-@@ -4,6 +4,7 @@
+@@ -4,11 +4,20 @@
  #include "../iop_emulator_const.h"
  
  #include <algorithm>
@@ -139,7 +224,20 @@ index 4832d8f..57e79fb 100644
  
  namespace ps2x::iop::detail
  {
-@@ -23,15 +24,24 @@ namespace ps2x::iop::detail
+     namespace
+     {
++        // A thread that calls DelayThread resumes this many cycles after the delay it asked for on the
++        // real IOP kernel: it reads the clock for its alarm 558 instructions after the call, and the alarm
++        // interrupt (intrman, the alarm list, the wake-up, rescheduling) takes 908 more to return into the
++        // thread. Measured by running the kernel's own code instruction by instruction on the IOP RAM of
++        // two PCSX2 save states (both gave the same counts), one cycle per instruction as this emulator
++        // counts them. Code that polls with DelayThread against a hardware timer needs it to drift.
++        constexpr uint64_t kDelayThreadWakeLatencyCycles = 1466u;
++
+         uint32_t alignUp(uint32_t value, uint32_t alignment)
+         {
+             if (alignment <= 1u)
+@@ -23,15 +32,24 @@ namespace ps2x::iop::detail
      {
      }
  
@@ -164,7 +262,7 @@ index 4832d8f..57e79fb 100644
      }
  
      bool IopKernel::dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
-@@ -62,6 +72,7 @@ namespace ps2x::iop::detail
+@@ -62,6 +80,7 @@ namespace ps2x::iop::detail
              }
              const int id = thread.id;
              m_threads.emplace(id, std::move(thread));
@@ -172,7 +270,17 @@ index 4832d8f..57e79fb 100644
              setV0(id);
              return true;
          }
-@@ -77,6 +88,7 @@ namespace ps2x::iop::detail
+@@ -74,9 +93,17 @@ namespace ps2x::iop::detail
+                 setV0(-1);
+                 return true;
+             }
++            // Only a dormant thread can be deleted; freeing a live thread's stack (or the running thread
++            // itself) would leave it running on freed memory.
++            if (it->second.state != IopThreadState::Dormant)
++            {
++                setV0(-414); // KE_NOT_DORMANT
++                return true;
++            }
              if (it->second.stackBase != 0u)
                  (void)m_memory.freeAllocation(it->second.stackBase);
              m_threads.erase(it);
@@ -180,7 +288,53 @@ index 4832d8f..57e79fb 100644
              setV0(0);
              return true;
          }
-@@ -387,7 +399,16 @@ namespace ps2x::iop::detail
+@@ -152,7 +179,7 @@ namespace ps2x::iop::detail
+             cpu.yielded = true;
+             return true;
+         case 18:
+-        case 19:
++        case 19: // ReleaseWaitThread / iReleaseWaitThread
+         {
+             const int id = static_cast<int>(cpu.gpr[4]);
+             const auto it = m_threads.find(id);
+@@ -161,13 +188,22 @@ namespace ps2x::iop::detail
+                 setV0(-1);
+                 return true;
+             }
+-            if (it->second.state == IopThreadState::Sleep ||
+-                it->second.state == IopThreadState::Delay ||
+-                it->second.state == IopThreadState::Semaphore ||
+-                it->second.state == IopThreadState::EventFlag)
++            IopThread &thread = it->second;
++            if (thread.state != IopThreadState::Sleep &&
++                thread.state != IopThreadState::Delay &&
++                thread.state != IopThreadState::Semaphore &&
++                thread.state != IopThreadState::EventFlag)
+             {
+-                it->second.state = IopThreadState::Ready;
++                setV0(-416); // KE_NOT_WAIT
++                return true;
+             }
++            thread.state = IopThreadState::Ready;
++            thread.waitId = 0;
++            thread.waitBits = 0;
++            thread.waitMode = 0;
++            thread.waitResultAddress = 0;
++            // The interrupted wait call returns KE_RELEASE_WAIT, so the thread cannot mistake it for success.
++            thread.cpu.gpr[2] = static_cast<uint32_t>(-418);
+             setV0(0);
+             return true;
+         }
+@@ -258,7 +294,7 @@ namespace ps2x::iop::detail
+             if (m_currentThread != nullptr)
+             {
+                 const uint64_t delayCycles = (static_cast<uint64_t>(cpu.gpr[4]) * kIopClockHz + 999'999ull) / 1'000'000ull;
+-                delayCurrentUntil(currentCycle + std::max<uint64_t>(delayCycles, 1u), cpu);
++                delayCurrentUntil(currentCycle + std::max<uint64_t>(delayCycles, 1u) + kDelayThreadWakeLatencyCycles, cpu);
+             }
+             setV0(0);
+             return true;
+@@ -387,7 +423,16 @@ namespace ps2x::iop::detail
              }
              if (it->second.current < it->second.maximum)
                  ++it->second.current;
@@ -198,7 +352,7 @@ index 4832d8f..57e79fb 100644
              setV0(0);
              return true;
          }
-@@ -478,6 +499,12 @@ namespace ps2x::iop::detail
+@@ -478,6 +523,12 @@ namespace ps2x::iop::detail
          return (mode & 1u) != 0u ? (event.bits & bits) != 0u : (event.bits & bits) == bits;
      }
  
@@ -211,7 +365,7 @@ index 4832d8f..57e79fb 100644
      void IopKernel::wakeEventWaiters(EventFlag &event)
      {
          for (auto &[threadId, thread] : m_threads)
-@@ -652,6 +679,33 @@ namespace ps2x::iop::detail
+@@ -652,6 +703,33 @@ namespace ps2x::iop::detail
          }
      }
  
@@ -245,7 +399,7 @@ index 4832d8f..57e79fb 100644
      void IopKernel::sleepCurrent(IopCpuState &cpu)
      {
          if (m_currentThread == nullptr)
-@@ -671,20 +725,13 @@ namespace ps2x::iop::detail
+@@ -671,20 +749,13 @@ namespace ps2x::iop::detail
  
      IopThread *IopKernel::beginNextReady(uint64_t currentCycle)
      {
@@ -271,7 +425,7 @@ index 4832d8f..57e79fb 100644
          }
          if (next == nullptr)
              return nullptr;
-@@ -699,10 +746,10 @@ namespace ps2x::iop::detail
+@@ -699,10 +770,10 @@ namespace ps2x::iop::detail
      uint64_t IopKernel::nextWakeCycle(uint64_t fallback) const
      {
          uint64_t nextWake = fallback;
@@ -285,7 +439,7 @@ index 4832d8f..57e79fb 100644
          }
          return nextWake;
      }
-@@ -719,6 +766,11 @@ namespace ps2x::iop::detail
+@@ -719,6 +790,11 @@ namespace ps2x::iop::detail
  
      void IopKernel::cleanupDeadThreads()
      {
@@ -297,7 +451,7 @@ index 4832d8f..57e79fb 100644
          for (auto thread = m_threads.begin(); thread != m_threads.end();)
          {
              if (thread->second.state != IopThreadState::Dead)
-@@ -730,6 +782,7 @@ namespace ps2x::iop::detail
+@@ -730,6 +806,7 @@ namespace ps2x::iop::detail
                  (void)m_memory.freeAllocation(thread->second.stackBase);
              thread = m_threads.erase(thread);
          }
@@ -1061,6 +1215,32 @@ index 2c8d8f7..3796998 100644
          case 9: // QueryBlockTopAddress
              if (const auto block = m_memory.allocationContaining(a0))
                  setV0(block->address);
+diff --git a/ps2xIOP/src/emulator/imports/iop_timrman.cpp b/ps2xIOP/src/emulator/imports/iop_timrman.cpp
+index 3d80897..4c4d63f 100644
+--- a/ps2xIOP/src/emulator/imports/iop_timrman.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_timrman.cpp
+@@ -436,6 +436,7 @@ namespace ps2x::iop::detail
+                 continue;
+ 
+             const Callback callback = compareDue ? timer.compareCallback : timer.overflowCallback;
++            const uint64_t dueCycle = compareDue ? timer.compareCycle : timer.overflowCycle;
+             timer.compareCycle = UINT64_MAX;
+             timer.overflowCycle = UINT64_MAX;
+             const uint32_t result = callback.function != 0u
+@@ -456,8 +457,12 @@ namespace ps2x::iop::detail
+             }
+             if (compareDue)
+                 timer.compare = timer.width == 16u ? (result & 0xFFFFu) : result;
++            // The hardware counter restarted at the match (dueCycle), not when the handler ran, so the
++            // service latency must not stretch the next period. If the service came a whole period
++            // late or more, restart from now instead of firing a burst of overdue callbacks.
++            const uint64_t period = ticksToCycles(timer, compareDue ? timer.compare : 0u);
+             timer.counterBase = 0u;
+-            timer.counterBaseCycle = currentCycle;
++            timer.counterBaseCycle = currentCycle - dueCycle < period ? dueCycle : currentCycle;
+             schedule(timer, currentCycle);
+         }
+ 
 diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
 index e5f63a9..d93fd19 100644
 --- a/ps2xIOP/src/emulator/iop_emulator.cpp
@@ -2386,10 +2566,15 @@ index b498155..6a1952e 100644
 +    }
  }
 diff --git a/ps2xIOP/tests/iop_import_tests.cpp b/ps2xIOP/tests/iop_import_tests.cpp
-index 3035618..53f8bc7 100644
+index 3035618..d6c4e01 100644
 --- a/ps2xIOP/tests/iop_import_tests.cpp
 +++ b/ps2xIOP/tests/iop_import_tests.cpp
-@@ -98,6 +98,126 @@ namespace
+@@ -1,3 +1,4 @@
++#include "emulator/iop_emulator_const.h"
+ #include "emulator/core/iop_cpu.h"
+ #include "emulator/core/iop_kernel.h"
+ #include "emulator/core/iop_memory.h"
+@@ -98,6 +99,126 @@ namespace
          return false;
      }
  
@@ -2516,16 +2701,199 @@ index 3035618..53f8bc7 100644
      bool testLoadcoreRebootLibraryMode()
      {
          IopMemory memory;
-@@ -330,7 +450,8 @@ namespace
+@@ -326,12 +447,190 @@ namespace
+                expect(executor.lastGp == 0x89AB0u, "timer callback lost the registering module GP") &&
+                expect(timrman.nextEventCycle(1000u) == 300u, "timer callback return did not rearm compare");
+     }
++
++    int startTestThread(IopKernel &kernel, IopMemory &memory, uint32_t descriptor, uint32_t entry, uint32_t priority)
++    {
++        memory.write32(descriptor + 0u, 0x02000000u); // TH_C
++        memory.write32(descriptor + 4u, 0u);
++        memory.write32(descriptor + 8u, entry);
++        memory.write32(descriptor + 12u, 0x800u);
++        memory.write32(descriptor + 16u, priority);
++        IopCpuState cpu{};
++        cpu.gpr[4] = descriptor;
++        if (!kernel.dispatchThreadImport(4u, cpu, 0u)) // CreateThread
++            return -1;
++        const int id = static_cast<int>(cpu.gpr[2]);
++        cpu = {};
++        cpu.gpr[4] = static_cast<uint32_t>(id);
++        if (!kernel.dispatchThreadImport(6u, cpu, 0u)) // StartThread
++            return -1;
++        return id;
++    }
++
++    bool testDeleteThreadOnlyDeletesDormantThreads()
++    {
++        // ps2autotests kernel/iop/thread/delete: DeleteThread fails with KE_NOT_DORMANT (-414) for the
++        // current thread and for a started thread, and succeeds once the thread is terminated.
++        IopMemory memory;
++        IopKernel kernel(memory);
++        kernel.reset();
++
++        const int worker = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
++        IopThread *running = kernel.beginNextReady(0u);
++        if (!expect(running != nullptr && running->id == worker, "the worker should run"))
++            return false;
++
++        const auto deleteThread = [&](int id)
++        {
++            IopCpuState call{};
++            call.gpr[4] = static_cast<uint32_t>(id);
++            return kernel.dispatchThreadImport(5u, call, 0u) ? static_cast<int32_t>(call.gpr[2]) : 1;
++        };
++        if (!expect(deleteThread(worker) == -414, "deleting the running thread must fail with KE_NOT_DORMANT") ||
++            !expect(kernel.threadCount() == 1u && kernel.inThread(), "the running thread must survive"))
++            return false;
++        kernel.endTimeslice(*running, kThreadReturnSentinel);
++
++        if (!expect(deleteThread(worker) == -414, "deleting a ready thread must fail with KE_NOT_DORMANT"))
++            return false;
++
++        IopCpuState terminate{};
++        terminate.gpr[4] = static_cast<uint32_t>(worker);
++        if (!expect(kernel.dispatchThreadImport(11u, terminate, 0u), "TerminateThread was not handled"))
++            return false;
++        return expect(deleteThread(worker) == 0, "deleting a terminated thread should succeed") &&
++               expect(kernel.threadCount() == 0u, "the deleted thread should be gone");
++    }
++
++    bool testTimrmanPeriodCountsFromTheMatch()
++    {
++        // A root counter in compare-reset mode restarts at the compare match, in hardware; the
++        // interrupt handler runs later, but the next period still counts from the match.
++        IopTimrman timrman;
++        timrman.reset();
++        IopCpuState cpu{};
++        cpu.gpr[4] = 1u; // SYSCLK
++        cpu.gpr[5] = 32u;
++        cpu.gpr[6] = 1u;
++        if (!expect(timrman.dispatchImport(4u, cpu, 100u), "AllocHardTimer was not handled"))
++            return false;
++        const uint32_t timerId = cpu.gpr[2];
++        cpu = {};
++        cpu.gpr[4] = timerId;
++        cpu.gpr[5] = 100u;
++        cpu.gpr[6] = 0x12340u;
++        if (!expect(timrman.dispatchImport(20u, cpu, 100u), "SetTimerHandler was not handled"))
++            return false;
++        cpu = {};
++        cpu.gpr[4] = timerId;
++        cpu.gpr[5] = 1u;
++        cpu.gpr[7] = 1u;
++        if (!expect(timrman.dispatchImport(22u, cpu, 100u), "SetupHardTimer was not handled"))
++            return false;
++        cpu = {};
++        cpu.gpr[4] = timerId;
++        if (!expect(timrman.dispatchImport(23u, cpu, 100u), "StartHardTimer was not handled") ||
++            !expect(timrman.nextEventCycle(1000u) == 200u, "timer compare was scheduled at the wrong cycle"))
++            return false;
++
++        RecordingExecutor executor;
++        executor.callbackResult = 100u;
++        timrman.serviceDue(230u, executor); // serviced 30 cycles after the match at 200
++        if (!expect(executor.calls == 1u, "timer callback did not run") ||
++            !expect(timrman.nextEventCycle(1000u) == 300u,
++                    "the next period must count from the match, not from the late service"))
++            return false;
++        timrman.serviceDue(399u, executor); // 99 cycles late: still within one period
++        if (!expect(executor.calls == 2u, "second timer callback did not run") ||
++            !expect(timrman.nextEventCycle(1000u) == 400u, "a late service must not shift the timer"))
++            return false;
++        timrman.serviceDue(650u, executor); // a whole period late or more: restart from the service
++        return expect(executor.calls == 3u, "third timer callback did not run") &&
++               expect(timrman.nextEventCycle(1000u) == 750u,
++                      "a service more than a period late should restart the counter from now");
++    }
++
++    bool testDelayThreadWakesAfterTheKernelLatency()
++    {
++        // The real kernel resumes a delayed thread 1,466 cycles after the requested delay (alarm set up,
++        // alarm interrupt, rescheduling), not at once.
++        IopMemory memory;
++        IopKernel kernel(memory);
++        kernel.reset();
++
++        const int sleeper = startTestThread(kernel, memory, 0x3000u, 0x10000u, 40u);
++        IopThread *running = kernel.beginNextReady(0u);
++        if (!expect(sleeper > 0 && running != nullptr && running->id == sleeper, "could not start the test thread"))
++            return false;
++        IopCpuState delay{};
++        delay.gpr[4] = 1000u; // DelayThread(1 ms) = 36,864 IOP cycles
++        if (!expect(kernel.dispatchThreadImport(33u, delay, 0u), "DelayThread was not handled"))
++            return false;
++        running->cpu.yielded = delay.yielded;
++        kernel.endTimeslice(*running, kThreadReturnSentinel);
++
++        if (!expect(kernel.beginNextReady(36'864u + 1'465u) == nullptr,
++                    "the thread must not resume before the kernel's wake-up latency has passed"))
++            return false;
++        running = kernel.beginNextReady(36'864u + 1'466u);
++        return expect(running != nullptr && running->id == sleeper,
++                      "the thread should resume once the delay and the kernel's latency have passed");
++    }
++
++    bool testReleaseWaitThreadInterruptsTheWait()
++    {
++        // ps2autotests kernel/iop/thread/releasewait: the released wait call returns KE_RELEASE_WAIT (-418)
++        // and a thread that is not waiting is refused with KE_NOT_WAIT (-416).
++        IopMemory memory;
++        IopKernel kernel(memory);
++        kernel.reset();
++
++        constexpr uint32_t semaphoreDescriptor = 0x3100u;
++        memory.write32(semaphoreDescriptor + 0u, 0u);
++        memory.write32(semaphoreDescriptor + 4u, 0u);
++        memory.write32(semaphoreDescriptor + 8u, 0u); // initial count
++        memory.write32(semaphoreDescriptor + 12u, 1u);
++        IopCpuState create{};
++        create.gpr[4] = semaphoreDescriptor;
++        if (!expect(kernel.dispatchSemaphoreImport(4u, create), "CreateSema was not handled"))
++            return false;
++        const int semaphore = static_cast<int>(create.gpr[2]);
++
++        const int waiter = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
++        IopThread *running = kernel.beginNextReady(0u);
++        if (!expect(running != nullptr && running->id == waiter, "the waiter should run"))
++            return false;
++        running->cpu.gpr[4] = static_cast<uint32_t>(semaphore);
++        if (!expect(kernel.dispatchSemaphoreImport(8u, running->cpu), "WaitSema was not handled"))
++            return false;
++        IopThread &waitingThread = *running;
++        kernel.endTimeslice(waitingThread, kThreadReturnSentinel);
++
++        IopCpuState release{};
++        release.gpr[4] = static_cast<uint32_t>(waiter);
++        if (!expect(kernel.dispatchThreadImport(18u, release, 0u), "ReleaseWaitThread was not handled") ||
++            !expect(release.gpr[2] == 0u, "releasing a waiting thread should succeed") ||
++            !expect(static_cast<int32_t>(waitingThread.cpu.gpr[2]) == -418,
++                    "the released WaitSema must return KE_RELEASE_WAIT, not success"))
++            return false;
++
++        release = {};
++        release.gpr[4] = static_cast<uint32_t>(waiter);
++        return expect(kernel.dispatchThreadImport(18u, release, 0u), "ReleaseWaitThread was not handled") &&
++               expect(static_cast<int32_t>(release.gpr[2]) == -416,
++                      "releasing a thread that is not waiting should fail with KE_NOT_WAIT");
++    }
+ }
  
  int main()
  {
 -    if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
+-        !testTimrmanPeriodicCallback())
 +    if (!testImportDecodeCache() || !testLoadcoreRebootLibraryMode() ||
 +        !testCdvdSpecialControl() || !testCdvdSearchFile() ||
-         !testTimrmanPeriodicCallback())
++        !testTimrmanPeriodicCallback() ||
++        !testDeleteThreadOnlyDeletesDormantThreads() ||
++        !testTimrmanPeriodCountsFromTheMatch() ||
++        !testDelayThreadWakesAfterTheKernelLatency() ||
++        !testReleaseWaitThreadInterruptsTheWait())
          return 1;
      std::cout << "ps2xIOP import tests passed\n";
+     return 0;
 diff --git a/ps2xRecomp/include/ps2recomp/code_generator.h b/ps2xRecomp/include/ps2recomp/code_generator.h
 index 1bdf0f6..84f0170 100644
 --- a/ps2xRecomp/include/ps2recomp/code_generator.h
@@ -3119,7 +3487,7 @@ index 1823a39..2ef9db2 100644
                      "    ctx->pc = ctx->cop0_errorepc; \n"
                      "    ctx->cop0_status &= ~0x4; \n" // Clear ERL bit
 diff --git a/ps2xRecomp/src/lib/elf_parser.cpp b/ps2xRecomp/src/lib/elf_parser.cpp
-index 9d3b9f0..7a1510b 100644
+index 9d3b9f0..fa4f838 100644
 --- a/ps2xRecomp/src/lib/elf_parser.cpp
 +++ b/ps2xRecomp/src/lib/elf_parser.cpp
 @@ -1405,6 +1405,34 @@ namespace
@@ -3235,6 +3603,57 @@ index 9d3b9f0..7a1510b 100644
                  {
                      starts.insert(candidates[index].target);
                  }
+@@ -2141,6 +2225,7 @@ namespace ps2recomp
+         int count = 0;
+         int skippedNonExecutable = 0;
+         int skippedInvalidRange = 0;
++        int skippedUnaligned = 0;
+         std::unordered_set<uint32_t> mapStarts;
+         while (std::getline(file, line))
+         {
+@@ -2163,6 +2248,14 @@ namespace ps2recomp
+                 uint32_t start = std::stoul(startStr, nullptr, 0);
+                 uint32_t end = std::stoul(endStr, nullptr, 0);
+ 
++                // EE instructions are 4-byte aligned, so an odd start (Ghidra decoding data or
++                // MIPS16 by mistake) cannot be a function and would only fail later in the function table.
++                if ((start & 3u) != 0u)
++                {
++                    ++skippedUnaligned;
++                    continue;
++                }
++
+                 const Section *section = FindFunctionSectionByAddress(m_sections, start);
+                 if (!section)
+                 {
+@@ -2217,6 +2310,13 @@ namespace ps2recomp
+                     m_reporter->warning("ghidra-map", "Ignored " + std::to_string(skippedInvalidRange) + " Ghidra function(s) with invalid ranges after section clamping.");
+                 }
+             }
++            if (skippedUnaligned > 0)
++            {
++                if (m_reporter)
++                {
++                    m_reporter->warning("ghidra-map", "Ignored " + std::to_string(skippedUnaligned) + " Ghidra function(s) whose start address is not 4-byte aligned.");
++                }
++            }
+ 
+             m_extraFunctions.erase(
+                 std::remove_if(m_extraFunctions.begin(), m_extraFunctions.end(),
+@@ -2265,11 +2365,11 @@ namespace ps2recomp
+             return true;
+         }
+ 
+-        if (skippedNonExecutable > 0 || skippedInvalidRange > 0)
++        if (skippedNonExecutable > 0 || skippedInvalidRange > 0 || skippedUnaligned > 0)
+         {
+             if (m_reporter)
+             {
+-                m_reporter->warning("ghidra-map", "Loaded 0 functions from Ghidra map after filtering (" + std::to_string(skippedNonExecutable) + " non-executable, " + std::to_string(skippedInvalidRange) + " invalid range).");
++                m_reporter->warning("ghidra-map", "Loaded 0 functions from Ghidra map after filtering (" + std::to_string(skippedNonExecutable) + " non-executable, " + std::to_string(skippedInvalidRange) + " invalid range, " + std::to_string(skippedUnaligned) + " unaligned).");
+             }
+         }
+ 
 diff --git a/ps2xRecomp/src/lib/fpu_translator.cpp b/ps2xRecomp/src/lib/fpu_translator.cpp
 index 944cee7..90e565e 100644
 --- a/ps2xRecomp/src/lib/fpu_translator.cpp
@@ -3947,6 +4366,27 @@ index a2bcb77..de0269e 100644
                             inst.rd, inst.rt);
      }
  
+diff --git a/ps2xRecomp/src/lib/mmi_translator.cpp b/ps2xRecomp/src/lib/mmi_translator.cpp
+index d8b3cbc..f42f943 100644
+--- a/ps2xRecomp/src/lib/mmi_translator.cpp
++++ b/ps2xRecomp/src/lib/mmi_translator.cpp
+@@ -107,12 +107,13 @@ namespace ps2recomp
+                 "SET_GPR_U64(ctx, {}, out); "
+                 "}}",
+                 rs, rd);
++        // EE halfword shifts use sa[3:0]; SSE zeroes/sign-fills counts above 15.
+         case MMI_PSLLH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_slli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_slli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa & 0xF);
+         case MMI_PSRLH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa & 0xF);
+         case MMI_PSRAH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srai_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srai_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa & 0xF);
+         case MMI_PSLLW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, _mm_slli_epi32(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
+         case MMI_PSRLW:
 diff --git a/ps2xRecomp/src/lib/ps2_recompiler.cpp b/ps2xRecomp/src/lib/ps2_recompiler.cpp
 index bb35a7a..e454531 100644
 --- a/ps2xRecomp/src/lib/ps2_recompiler.cpp
@@ -4239,7 +4679,7 @@ index b01a937..cc93b33 100644
          case SPECIAL_MFSA:
              return fmt::format("SET_GPR_U32(ctx, {}, ctx->sa);", inst.rd);
 diff --git a/ps2xRecomp/src/lib/vu_translation_helpers.cpp b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
-index 509fd07..025a355 100644
+index 509fd07..1137c52 100644
 --- a/ps2xRecomp/src/lib/vu_translation_helpers.cpp
 +++ b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
 @@ -75,21 +75,24 @@ namespace ps2recomp
@@ -4270,6 +4710,31 @@ index 509fd07..025a355 100644
      }
  
      std::string CodeGenerator::translateVU_VMTIR(const Instruction &inst)
+@@ -164,17 +167,18 @@ namespace ps2recomp
+ 
+     std::string CodeGenerator::translateVU_VCALLMSR(const Instruction &inst)
+     {
+-        // VCALLMSR calls a VU0 microprogram at address stored in integer register
+-        uint8_t vis_reg_idx = inst.rd; // Source integer register (vis)
++        // VCALLMSR always starts the VU0 microprogram at CMSAR0. The assembler spells the
++        // operand "vi27" because CMSAR0 is control register 27, but vi[] only holds the
++        // 16 integer registers; CTC2/CFC2 keep CMSAR0 in ctx->vu0_cmsar0, so read it there.
++        (void)inst;
+ 
+         return fmt::format(
+             "{{ "
+-            "    uint16_t instr_index = ctx->vi[{}] & 0x1FF; "             // Get instruction index from VI[IS], mask to 9 bits
+-            "    uint32_t target_byte_addr = (uint32_t)instr_index << 3; " // Convert to byte address
++            "    uint16_t instr_index = static_cast<uint16_t>(ctx->vu0_cmsar0 & 0x1FF); " // CMSAR0 holds an instruction index, mask to 9 bits
++            "    uint32_t target_byte_addr = (uint32_t)instr_index << 3; "                // Convert to byte address
+             "    ctx->vu0_pc = target_byte_addr; "
+             "    runtime->vu0StartMicroProgram(rdram, ctx, target_byte_addr); "
+-            "}}",
+-            vis_reg_idx);
++            "}}");
+     }
+ 
+     std::string CodeGenerator::translateVU_VRNEXT(const Instruction &inst)
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
 index 589d768..1ac2312 100644
 --- a/ps2xRuntime/CMakeLists.txt
@@ -4303,6 +4768,19 @@ index 589d768..1ac2312 100644
  target_sources(ps2_runtime PRIVATE
      ${KERNEL_SRC_FILES}
  )
+diff --git a/ps2xRuntime/cmake/ReleaseMode.cmake b/ps2xRuntime/cmake/ReleaseMode.cmake
+index 92ef0d5..b8ccbe3 100644
+--- a/ps2xRuntime/cmake/ReleaseMode.cmake
++++ b/ps2xRuntime/cmake/ReleaseMode.cmake
+@@ -19,7 +19,7 @@ function(EnableFastReleaseMode TargetName)
+                 /DNDEBUG
+                 /arch:AVX2 # Advanced Vector Extensions 2
+                 /GS- # Disable Buffer Security Check (faster)
+-                /Qspectre- # Disable Spectre mitigations (faster)
++                $<$<CXX_COMPILER_ID:MSVC>:/Qspectre-> # Disable Spectre mitigations (faster), cl.exe only: clang-cl rejects it
+             >
+         )
+ 
 diff --git a/ps2xRuntime/include/ps2_cg.h b/ps2xRuntime/include/ps2_cg.h
 new file mode 100644
 index 0000000..19f30f1
@@ -4761,7 +5239,7 @@ index 4b9242c..9adc3f4 100644
      DebugUiCallback m_debugUiDrawCallback = nullptr;
      DebugUiCallback m_debugUiShutdownCallback = nullptr;
 diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
-index 0f19c9f..80f65d7 100644
+index 0f19c9f..e16bbc0 100644
 --- a/ps2xRuntime/include/ps2_runtime_macros.h
 +++ b/ps2xRuntime/include/ps2_runtime_macros.h
 @@ -141,10 +141,53 @@ static inline uint32_t ps2_plzcw32(uint32_t x)
@@ -4822,7 +5300,31 @@ index 0f19c9f..80f65d7 100644
  #define PS2_VMULQ(a, q) _mm_mul_ps((__m128)(a), _mm_set1_ps(q))
  #define PS2_VBLEND(a, b, mask) PS2_BLENDV_PS((__m128)(a), (__m128)(b), (__m128)(mask))
  
-@@ -605,11 +648,12 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
+@@ -224,7 +267,11 @@ static inline uint64_t Ps2FastRead64(const uint8_t *rdram, uint32_t addr)
+ 
+ static inline __m128i Ps2FastRead128(const uint8_t *rdram, uint32_t addr)
+ {
+-    const uint32_t offset = addr & PS2_RAM_MASK;
++    // EE LQ ignores the low 4 bits of the effective address (16-byte
++    // alignment is forced, not faulted). Gen code for LQ lands here, so an
++    // unaligned guest LQ must read the aligned quadword below — Sony's libc
++    // memcpy relies on it (LQ at src+0x00/0x10/0x20/0x30 + QFSRV repair).
++    const uint32_t offset = (addr & ~0xFu) & PS2_RAM_MASK;
+     if (!Ps2FastRangeIsContiguous(offset, sizeof(__m128i)))
+     {
+         alignas(16) uint8_t wrapped[sizeof(__m128i)];
+@@ -297,7 +344,9 @@ static inline void Ps2FastWrite64(uint8_t *rdram, uint32_t addr, uint64_t value)
+ 
+ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
+ {
+-    const uint32_t offset = addr & PS2_RAM_MASK;
++    // EE SQ ignores the low 4 bits of the effective address — same as
++    // Ps2FastRead128 above.
++    const uint32_t offset = (addr & ~0xFu) & PS2_RAM_MASK;
+     if (!Ps2FastRangeIsContiguous(offset, sizeof(__m128i)))
+     {
+         alignas(16) uint8_t wrapped[sizeof(__m128i)];
+@@ -605,11 +654,12 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
  
  // FPU (COP1) operations
  #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
@@ -4840,7 +5342,7 @@ index 0f19c9f..80f65d7 100644
  #define FPU_ABS_S(a) fabsf((float)(a))
  #define FPU_MOV_S(a) ((float)(a))
  #define FPU_NEG_S(a) (-(float)(a))
-@@ -623,7 +667,16 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
+@@ -623,7 +673,16 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
  #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
  #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
  #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
@@ -5171,6 +5673,21 @@ index f247ff9..9b46682 100644
      std::deque<EeEvent> m_events;
      std::vector<ScheduledEvent> m_deadlines;
      std::deque<GuestInvocation> m_pendingInvocations;
+diff --git a/ps2xRuntime/include/runtime/ps2_address.h b/ps2xRuntime/include/runtime/ps2_address.h
+index f7689e0..feb22e6 100644
+--- a/ps2xRuntime/include/runtime/ps2_address.h
++++ b/ps2xRuntime/include/runtime/ps2_address.h
+@@ -47,7 +47,9 @@ static inline constexpr bool Ps2IsPhysicalSpecialAddress(uint32_t physAddr)
+            Ps2AddressInRange(physAddr, PS2_SCRATCHPAD_BASE, PS2_SCRATCHPAD_SIZE) ||
+            Ps2AddressInRange(physAddr, PS2_IO_BASE, PS2_IO_SIZE) ||
+            Ps2AddressInRange(physAddr, PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE) ||
+-           (physAddr >= PS2_VU0_DATA_BASE && physAddr < (PS2_VU1_CODE_BASE + PS2_VU1_CODE_SIZE));
++           // All four VU memories (VU0 code 0x11000000 .. VU1 data end 0x11010000) must take the slow
++           // path; otherwise VU0 microcode and VU1 data writes land in main RAM at 0x01000000+.
++           (physAddr >= PS2_VU0_CODE_BASE && physAddr < (PS2_VU1_DATA_BASE + PS2_VU1_DATA_SIZE));
+ }
+ 
+ static inline constexpr bool Ps2IsSpecialAddress(uint32_t addr)
 diff --git a/ps2xRuntime/include/runtime/ps2_dma_stats.h b/ps2xRuntime/include/runtime/ps2_dma_stats.h
 new file mode 100644
 index 0000000..7259e3f
@@ -5804,7 +6321,7 @@ index 0000000..00c7510
 +    std::atomic<bool> m_preciseFailed{false};
 +};
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index c5e31c4..3ed1f16 100644
+index c5e31c4..8718b9d 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 @@ -1,13 +1,438 @@
@@ -6716,7 +7233,26 @@ index c5e31c4..3ed1f16 100644
      }
      if (ownedStack != 0u)
      {
-@@ -1271,6 +1921,8 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+@@ -645,7 +1295,8 @@ void EeScheduler::sleepCurrent()
+     if (self->wakeupCount != 0u)
+     {
+         --self->wakeupCount;
+-        setReturnS32(&self->activeContext(), KE_OK);
++        // The EE kernel's SleepThread returns the caller's thread id.
++        setReturnS32(&self->activeContext(), self->id);
+         return;
+     }
+     blockCurrent(EeWaitState{EeWaitReason::Sleep, std::monostate{}});
+@@ -670,7 +1321,7 @@ int EeScheduler::wakeupThread(int id, bool interruptSafe)
+     if ((target->status == EeThreadStatus::Waiting || target->status == EeThreadStatus::WaitingSuspended) &&
+         target->wait.reason == EeWaitReason::Sleep)
+     {
+-        makeReady(*target, KE_OK, interruptSafe);
++        makeReady(*target, target->id, interruptSafe);
+     }
+     else
+     {
+@@ -1271,6 +1922,8 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
              matching.push_back(handler);
          }
      }
@@ -6725,7 +7261,7 @@ index c5e31c4..3ed1f16 100644
      std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
                { return left.order < right.order; });
      for (const EeIrqHandler &handler : matching)
-@@ -1430,7 +2082,13 @@ const EeEventFlag *EeScheduler::eventFlag(int id) const
+@@ -1430,7 +2083,13 @@ const EeEventFlag *EeScheduler::eventFlag(int id) const
  
  GuestThread *EeScheduler::currentThread()
  {
@@ -6740,7 +7276,16 @@ index c5e31c4..3ed1f16 100644
  }
  
  const GuestThread *EeScheduler::currentThread() const
-@@ -1743,6 +2401,7 @@ void EeScheduler::applyPendingPreemption()
+@@ -1643,6 +2302,8 @@ void EeScheduler::makeDormant(GuestThread &item)
+     removeReady(item);
+     removeFromWaitObject(item);
+     item.status = EeThreadStatus::Dormant;
++    // The EE kernel drops a ChangeThreadPriority when the thread exits or is terminated.
++    item.currentPriority = item.initialPriority;
+     item.wait = {};
+     item.resumeCompletion = {};
+     item.suspendCount = 0;
+@@ -1743,6 +2404,7 @@ void EeScheduler::applyPendingPreemption()
  void EeScheduler::processPendingEvents()
  {
      assertExecutor();
@@ -6748,7 +7293,7 @@ index c5e31c4..3ed1f16 100644
      processDueDeadlines();
      const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
      m_pendingEeTimerInterrupts = 0u;
-@@ -1750,31 +2409,46 @@ void EeScheduler::processPendingEvents()
+@@ -1750,31 +2412,46 @@ void EeScheduler::processPendingEvents()
      {
          if ((timerInterrupts & (1u << timer)) != 0u)
          {
@@ -6804,7 +7349,7 @@ index c5e31c4..3ed1f16 100644
      for (;;)
      {
          std::vector<ScheduledEvent> due;
-@@ -1800,14 +2474,22 @@ void EeScheduler::processDueDeadlines()
+@@ -1800,14 +2477,22 @@ void EeScheduler::processDueDeadlines()
  
              if (now < pacingDeadline)
              {
@@ -6830,7 +7375,7 @@ index c5e31c4..3ed1f16 100644
              }
  
              const auto pacedNow = std::chrono::steady_clock::now();
-@@ -1850,8 +2532,8 @@ void EeScheduler::processDueDeadlines()
+@@ -1850,8 +2535,8 @@ void EeScheduler::processDueDeadlines()
                  scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                                scheduled.hostDeadline + kVBlankDuration,
                                EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
@@ -6841,7 +7386,7 @@ index c5e31c4..3ed1f16 100644
                                EeEvent{EeEventType::VBlankStart, 0, 0});
              }
              processEvent(scheduled.event);
-@@ -1861,6 +2543,7 @@ void EeScheduler::processDueDeadlines()
+@@ -1861,6 +2546,7 @@ void EeScheduler::processDueDeadlines()
  
  void EeScheduler::processEvent(const EeEvent &event)
  {
@@ -6849,7 +7394,7 @@ index c5e31c4..3ed1f16 100644
      switch (event.type)
      {
      case EeEventType::Stop:
-@@ -1868,6 +2551,10 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1868,6 +2554,10 @@ void EeScheduler::processEvent(const EeEvent &event)
          break;
      case EeEventType::VBlankStart:
          ++m_vsyncTick;
@@ -6860,7 +7405,7 @@ index c5e31c4..3ed1f16 100644
          m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
          if ((m_vsyncTick & 1u) != 0u)
          {
-@@ -1888,6 +2575,18 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1888,6 +2578,18 @@ void EeScheduler::processEvent(const EeEvent &event)
          }
          m_vsyncFlagAddress = 0u;
          m_vsyncTickAddress = 0u;
@@ -6879,7 +7424,7 @@ index c5e31c4..3ed1f16 100644
          completeVSync(m_vsyncTick);
          if (m_gsVSyncCallback != 0u && m_runtime.hasFunction(m_gsVSyncCallback))
          {
-@@ -1909,6 +2608,11 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1909,6 +2611,11 @@ void EeScheduler::processEvent(const EeEvent &event)
          dispatchIrq(false, 3u);
          break;
      case EeEventType::Dmac:
@@ -6891,7 +7436,7 @@ index c5e31c4..3ed1f16 100644
          break;
      case EeEventType::Alarm:
      {
-@@ -1994,63 +2698,106 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
+@@ -1994,63 +2701,106 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
      std::memcpy(m_rdram + physical, &value, sizeof(value));
  }
  
@@ -7035,7 +7580,7 @@ index c5e31c4..3ed1f16 100644
      }
  }
  
-@@ -2063,7 +2810,7 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
+@@ -2063,7 +2813,7 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
          m_deadlines.push_back(ScheduledEvent{deadlineCycle, hostDeadline, event, ++m_eventSequence});
          updateNextDeadline();
      }
@@ -7044,7 +7589,7 @@ index c5e31c4..3ed1f16 100644
  }
  
  void EeScheduler::updateNextDeadline()
-@@ -2144,3 +2891,23 @@ void EeScheduler::publishIdleDebugContext()
+@@ -2144,3 +2894,23 @@ void EeScheduler::publishIdleDebugContext()
          publishDebugContext(selected->activeContext());
      }
  }
@@ -7256,10 +7801,83 @@ index e1be7d2..17803b8 100644
          std::lock_guard<std::mutex> lock(g_audio_stub_mutex);
          resetAudioStubStateUnlocked();
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
-index 9c54919..aed4cb5 100644
+index 9c54919..c666b97 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
-@@ -347,7 +347,7 @@ namespace ps2_stubs
+@@ -122,7 +122,6 @@ namespace ps2_stubs
+             runtime->gs().writeRegister(static_cast<uint8_t>(clear.testb.reg & 0xFFu), clear.testb.value);
+         }
+ 
+-        void refreshPacketBuilderPendingCount(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr);
+         void writePacketBuilderCurrent(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr, uint32_t currentAddr);
+ 
+         void initPacketBuilderState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -158,6 +157,24 @@ namespace ps2_stubs
+             }
+ 
+             writePacketBuilderCurrent(rdram, runtime, stateAddr, currentAddr);
++
++            // libpkt terminate (and the game's own copy of it) addu's ((cur - tag) >> 4) - 1
++            // into the whole open DMA-tag word, once. Data stubs must leave that word alone.
++            uint32_t tagAddr = 0u;
++            uint32_t word0 = 0u;
++            if (tryReadWordFromGuest(rdram, runtime, stateAddr + 8u, tagAddr) &&
++                tagAddr != 0u &&
++                tryReadWordFromGuest(rdram, runtime, tagAddr, word0))
++            {
++                const int32_t qwcAdd = (static_cast<int32_t>(currentAddr - tagAddr) >> 4) - 1;
++                word0 = static_cast<uint32_t>(static_cast<int32_t>(word0) + qwcAdd);
++                writeGuestBytes(rdram,
++                                runtime,
++                                tagAddr,
++                                reinterpret_cast<const uint8_t *>(&word0),
++                                sizeof(word0));
++            }
++
+             writeGuestBytes(rdram,
+                             runtime,
+                             stateAddr + 8u,
+@@ -227,39 +244,9 @@ namespace ps2_stubs
+                             sizeof(temp));
+         }
+ 
+-        void refreshPacketBuilderPendingCount(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr)
+-        {
+-            uint32_t currentAddr = 0u;
+-            uint32_t pendingCountAddr = 0u;
+-            if (!tryReadWordFromGuest(rdram, runtime, stateAddr, currentAddr) ||
+-                !tryReadWordFromGuest(rdram, runtime, stateAddr + 8u, pendingCountAddr) ||
+-                pendingCountAddr == 0u ||
+-                currentAddr <= pendingCountAddr)
+-            {
+-                return;
+-            }
+-
+-            uint32_t countWord = 0u;
+-            if (!tryReadWordFromGuest(rdram, runtime, pendingCountAddr, countWord))
+-            {
+-                return;
+-            }
+-
+-            const uint32_t deltaBytes = currentAddr - pendingCountAddr;
+-            uint32_t deltaQwords = 0u;
+-            if (deltaBytes >= 16u)
+-            {
+-                deltaQwords = (deltaBytes >> 4u) - 1u;
+-            }
+-
+-            countWord = (countWord & 0xFFFF0000u) | (deltaQwords & 0xFFFFu);
+-            writeGuestU32(rdram, runtime, pendingCountAddr, countWord);
+-        }
+-
+         void writePacketBuilderCurrent(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr, uint32_t currentAddr)
+         {
+             writeGuestU32(rdram, runtime, stateAddr, currentAddr);
+-            refreshPacketBuilderPendingCount(rdram, runtime, stateAddr);
+         }
+ 
+         uint32_t reservePacketBuilderWords(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr, uint32_t wordCount)
+@@ -347,7 +334,7 @@ namespace ps2_stubs
              {
                  packetQwords >>= 1u;
              }
@@ -7268,6 +7886,19 @@ index 9c54919..aed4cb5 100644
              {
                  uint32_t nreg = static_cast<uint32_t>((tagValue >> 60u) & 0xFu);
                  if (nreg == 0u)
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
+index d467c4b..c1466e2 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
+@@ -836,7 +836,7 @@ namespace ps2_stubs
+     void fseek(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         uint32_t file_handle = getRegU32(ctx, 4); // $a0
+-        long offset = (long)getRegU32(ctx, 5);    // $a1 (Note: might need 64-bit for large files?)
++        const long offset = static_cast<int32_t>(getRegU32(ctx, 5)); // $a1 is a signed 32-bit guest long
+         int whence = (int)getRegU32(ctx, 6);      // $a2 (SEEK_SET, SEEK_CUR, SEEK_END)
+         int ret = -1;                             // Default error
+ 
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
 index 44eaef4..0579a42 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
@@ -9232,6 +9863,103 @@ index 07fcd29..2372e1a 100644
 +{
 +    return kHlePoolBytes;
 +}
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
+index 5110ee2..6d4d4d6 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
+@@ -133,8 +133,10 @@ namespace ps2_syscalls
+                               bool interruptSafe)
+         {
+             EeScheduler &ee = scheduler(rdram, ctx, runtime);
+-            const int result = ee.wakeupThread(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
+-            setReturnS32(ctx, result);
++            const int id = static_cast<int>(getRegU32(ctx, 4));
++            // The EE kernel returns the thread id on success.
++            const int result = ee.wakeupThread(id, interruptSafe);
++            setReturnS32(ctx, result == KE_OK ? id : result);
+             ee.transferIfRequested(interruptSafe);
+         }
+ 
+@@ -247,7 +249,8 @@ namespace ps2_syscalls
+         {
+             runtime->guestFree(ownedStack);
+         }
+-        setReturnS32(ctx, result);
++        // The EE kernel returns the thread id on success.
++        setReturnS32(ctx, result == KE_OK ? id : result);
+     }
+ 
+     void StartThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -282,7 +285,8 @@ namespace ps2_syscalls
+             target->ownsStack = true;
+         }
+         const int result = ee.startThread(id, arg, *ctx, false);
+-        setReturnS32(ctx, result);
++        // The EE kernel returns the thread id on success.
++        setReturnS32(ctx, result == KE_OK ? id : result);
+         ee.transferIfRequested(false);
+     }
+ 
+@@ -301,13 +305,15 @@ namespace ps2_syscalls
+     void TerminateThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         EeScheduler &ee = scheduler(rdram, ctx, runtime);
++        const int id = static_cast<int>(getRegU32(ctx, 4));
+         uint32_t ownedStack = 0;
+-        const int result = ee.terminateThread(static_cast<int>(getRegU32(ctx, 4)), ownedStack, false);
++        const int result = ee.terminateThread(id, ownedStack, false);
+         if (ownedStack != 0u)
+         {
+             runtime->guestFree(ownedStack);
+         }
+-        setReturnS32(ctx, result);
++        // The EE kernel returns the thread id on success.
++        setReturnS32(ctx, result == KE_OK ? id : result);
+     }
+ 
+     void SuspendThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -345,14 +351,22 @@ namespace ps2_syscalls
+             setReturnS32(ctx, KE_UNKNOWN_THID);
+             return;
+         }
+-        auto *status = getEeGuestStruct<ee_thread_status_t>(rdram, getRegU32(ctx, 5));
++        // The EE kernel returns the thread's status bits, and still does so for a null struct.
++        const int rawStatus = rawThreadStatus(thread->status);
++        const uint32_t statusAddress = getRegU32(ctx, 5);
++        if (statusAddress == 0u)
++        {
++            setReturnS32(ctx, rawStatus);
++            return;
++        }
++        auto *status = getEeGuestStruct<ee_thread_status_t>(rdram, statusAddress);
+         if (!status)
+         {
+             setReturnS32(ctx, KE_ERROR);
+             return;
+         }
+         *status = {};
+-        status->status = rawThreadStatus(thread->status);
++        status->status = rawStatus;
+         status->func = thread->entry;
+         status->stack = thread->stack;
+         status->stack_size = static_cast<int>(thread->stackSize);
+@@ -364,7 +378,7 @@ namespace ps2_syscalls
+         status->waitType = rawWaitType(thread->wait.reason);
+         status->waitId = waitId(*thread);
+         status->wakeupCount = thread->wakeupCount;
+-        setReturnS32(ctx, KE_OK);
++        setReturnS32(ctx, rawStatus);
+     }
+ 
+     void iReferThreadStatus(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -376,7 +390,6 @@ namespace ps2_syscalls
+     {
+         EeScheduler &ee = scheduler(rdram, ctx, runtime);
+         ee.sleepCurrent();
+-        setReturnS32(ctx, KE_OK);
+     }
+ 
+     void WakeupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 diff --git a/ps2xRuntime/src/lib/ee_dispatch_profile.cpp b/ps2xRuntime/src/lib/ee_dispatch_profile.cpp
 new file mode 100644
 index 0000000..c3754ac
@@ -9829,7 +10557,7 @@ index 0000000..2e4ef9e
 +
 +void ps2IopDrainPosted(PS2Runtime &runtime);
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 37b6a4d..275a996 100644
+index 37b6a4d..39ed346 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -1,8 +1,17 @@
@@ -10258,13 +10986,18 @@ index 37b6a4d..275a996 100644
 +        {
 +            continue;
 +        }
-+
+ 
+-    constexpr uint32_t kGifStat = 0x10003020u;
+-    constexpr uint32_t kGifFqcMask = 0x1F000000u;
+-    auto gifStatIt = m_ioRegisters.find(kGifStat);
+-    if (gifStatIt != m_ioRegisters.end())
+-        gifStatIt->second &= ~kGifFqcMask;
 +        const uint32_t count = timer.count & 0xFFFFu;
 +        const uint32_t compare = timer.compare & 0xFFFFu;
 +        const uint64_t compareDistance = ticksUntilMatch(count, compare);
 +        const uint64_t overflowDistance = 0x10000ull - count;
 +        uint64_t eventTicks = std::numeric_limits<uint64_t>::max();
-+
+ 
 +        if ((timer.mode & kEeTimerModeCmpe) != 0u &&
 +            (timer.mode & kEeTimerModeEquf) == 0u)
 +        {
@@ -10282,12 +11015,7 @@ index 37b6a4d..275a996 100644
 +        {
 +            continue;
 +        }
- 
--    constexpr uint32_t kGifStat = 0x10003020u;
--    constexpr uint32_t kGifFqcMask = 0x1F000000u;
--    auto gifStatIt = m_ioRegisters.find(kGifStat);
--    if (gifStatIt != m_ioRegisters.end())
--        gifStatIt->second &= ~kGifFqcMask;
++
 +        const uint64_t clockHz = kEeTimerClockHz[timer.mode & kEeTimerModeClksMask];
 +        const uint64_t numerator = eventTicks * kEeClockHz - timer.clockRemainder;
 +        const uint64_t cycles = (numerator + clockHz - 1u) / clockHz;
@@ -10295,7 +11023,7 @@ index 37b6a4d..275a996 100644
 +    }
 +    return nearest;
 +}
- 
++
 +// Applies eeCycles to the timers (counting, compare/overflow flags); returns the timers whose interrupt flag was set.
 +template <class Timers>
 +static uint32_t eeTimersAdvanceLoop(Timers &timers, uint64_t eeCycles) noexcept
@@ -10488,7 +11216,22 @@ index 37b6a4d..275a996 100644
      if (isIoRegister(address))
      {
          uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-@@ -840,6 +1234,13 @@ __m128i PS2Memory::read128(uint32_t address)
+@@ -832,14 +1226,24 @@ uint64_t PS2Memory::read64(uint32_t address)
+ 
+ __m128i PS2Memory::read128(uint32_t address)
+ {
+-    if (address & 15)
+-    {
+-        throw std::runtime_error("Unaligned 128-bit read at address: 0x" + std::to_string(address));
+-    }
++    // EE LQ ignores the low 4 bits of the effective address (16-byte alignment
++    // is forced, not faulted). Sony's libc memcpy exploits this: it loads an
++    // unaligned source with LQ at src+0x00/0x10/0x20/0x30 and repairs the
++    // lanes with QFSRV. Throwing here corrupted every such copy by the
++    // misalignment (MOH:Vanguard stream-manager reload copied its BRGR blob
++    // 8 bytes late, underflowing the reload size to -1784).
++    address &= ~0xFu;
+ 
      const bool scratch = isScratchpad(address);
      uint32_t physAddr = translateAddress(address);
  
@@ -10502,7 +11245,7 @@ index 37b6a4d..275a996 100644
      if (scratch)
      {
          inRange(physAddr, sizeof(__m128i), PS2_SCRATCHPAD_SIZE, "read128 scratchpad", address);
-@@ -1011,6 +1412,12 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+@@ -1011,6 +1415,12 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
          throw std::runtime_error("Unaligned 64-bit write at address: 0x" + std::to_string(address));
      }
  
@@ -10515,7 +11258,18 @@ index 37b6a4d..275a996 100644
      if (isGsPrivReg(address))
      {
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
-@@ -1070,6 +1477,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1062,14 +1472,20 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+ 
+ void PS2Memory::write128(uint32_t address, __m128i value)
+ {
+-    if (address & 15)
+-    {
+-        throw std::runtime_error("Unaligned 128-bit write at address: 0x" + std::to_string(address));
+-    }
++    // EE SQ ignores the low 4 bits of the effective address — same semantics
++    // as read128 above (16-byte alignment is forced, not faulted).
++    address &= ~0xFu;
+ 
      const bool scratch = isScratchpad(address);
      uint32_t physAddr = translateAddress(address);
  
@@ -10529,7 +11283,7 @@ index 37b6a4d..275a996 100644
      if (!scratch && physAddr == 0x10004000u) // VIF0_FIFO
      {
          alignas(16) uint8_t fifoData[16];
-@@ -1081,6 +1495,7 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1081,6 +1497,7 @@ void PS2Memory::write128(uint32_t address, __m128i value)
      {
          alignas(16) uint8_t fifoData[16];
          _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
@@ -10537,7 +11291,7 @@ index 37b6a4d..275a996 100644
          processVIF1Data(fifoData, sizeof(fifoData));
          return;
      }
-@@ -1124,10 +1539,23 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1124,10 +1541,23 @@ void PS2Memory::write128(uint32_t address, __m128i value)
  
  bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
  {
@@ -10561,7 +11315,7 @@ index 37b6a4d..275a996 100644
          EeTimer &timer = m_eeTimers[timerIndex];
          switch (timerOffset)
          {
-@@ -1155,6 +1583,19 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1155,6 +1585,19 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          default:
              return false;
          }
@@ -10581,7 +11335,7 @@ index 37b6a4d..275a996 100644
          return true;
      }
  
-@@ -1221,6 +1662,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1221,6 +1664,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
      if (address >= 0x10003C00u && address < 0x10003E00u)
      {
          m_vifWriteCount.fetch_add(1, std::memory_order_relaxed);
@@ -10591,7 +11345,7 @@ index 37b6a4d..275a996 100644
  
          switch (address)
          {
-@@ -1231,6 +1675,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1231,6 +1677,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                  std::memset(&vif1_regs, 0, sizeof(vif1_regs));
                  m_vif1PendingPath2ImageQwc = 0u;
                  m_vif1PendingPath2DirectHl = false;
@@ -10599,7 +11353,7 @@ index 37b6a4d..275a996 100644
                  m_path3Masked = false;
                  if (wasPath3Masked)
                      flushMaskedPath3Packets();
-@@ -1302,14 +1747,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1302,14 +1749,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
              }
  
              const uint32_t channelBase = address & 0xFFFFFF00;
@@ -10621,7 +11375,7 @@ index 37b6a4d..275a996 100644
  
              if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
              {
-@@ -1339,17 +1790,42 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1339,17 +1792,42 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                  }
                  else if (mode == 1)
                  {
@@ -10668,7 +11422,7 @@ index 37b6a4d..275a996 100644
                          uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
                          const bool scratch = isScratchpad(srcAddr);
                          uint32_t src = 0;
-@@ -1376,7 +1852,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1376,7 +1854,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                  chunk = maxSz2 - src;
                              if (chunk == 0)
                                  break;
@@ -10678,7 +11432,7 @@ index 37b6a4d..275a996 100644
                              bytes -= chunk;
                              src += chunk;
                          }
-@@ -1395,7 +1872,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1395,7 +1874,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
  
                          // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
                          // the tag payload. VIF chains use those bytes for two VIFcodes.
@@ -10687,7 +11441,7 @@ index 37b6a4d..275a996 100644
                      };
  
                      const bool isVifChannel =
-@@ -1438,13 +1915,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1438,13 +1917,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                          uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFF);
                          uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7);
                          const bool irq = ((tag >> 31) & 0x1ull) != 0ull;
@@ -10706,7 +11460,7 @@ index 37b6a4d..275a996 100644
  
                          switch (id)
                          {
-@@ -1480,8 +1961,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1480,8 +1963,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                      asr1 = retAddr;
                                      asp = 2u;
                                  }
@@ -10725,7 +11479,7 @@ index 37b6a4d..275a996 100644
                              break;
                          case 6:
                              dataAddr = tagAddr + 16;
-@@ -1510,9 +2000,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1510,9 +2002,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                              break;
                          }
  
@@ -10747,7 +11501,7 @@ index 37b6a4d..275a996 100644
                          if (hasPayload)
                              appendData(dataAddr, tagQwc);
                          if (irq && tieEnabled)
-@@ -1521,6 +2022,26 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1521,6 +2024,26 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                              break;
                      }
  
@@ -10774,7 +11528,7 @@ index 37b6a4d..275a996 100644
                      m_ioRegisters[channelBase + 0x30] = tagAddr;
                      m_ioRegisters[channelBase + 0x40] = asr0;
                      m_ioRegisters[channelBase + 0x50] = asr1;
-@@ -1548,6 +2069,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1548,6 +2071,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                              m_pendingVif0Transfers.push_back(std::move(pt));
                          }
                      }
@@ -10783,7 +11537,7 @@ index 37b6a4d..275a996 100644
                      // else if (channelBase == 0x10009000u)
                      // {
  
-@@ -1562,7 +2085,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1562,7 +2087,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                      (channelBase == 0x1000A000u) ? (m_gifPacketCallback || m_gifArbiter != nullptr) : true;
                  if (autoProcessTransfers)
                  {
@@ -10794,7 +11548,7 @@ index 37b6a4d..275a996 100644
                  }
              }
          }
-@@ -1584,6 +2109,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1584,6 +2111,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
      return false;
  }
  
@@ -10815,7 +11569,7 @@ index 37b6a4d..275a996 100644
  bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
  {
      static constexpr uint32_t kSprFromChannel = 0x1000D000u;
-@@ -1591,9 +2130,188 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+@@ -1591,9 +2132,188 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
      if (channelBase != kSprFromChannel && channelBase != kSprToChannel)
          return false;
  
@@ -11005,7 +11759,7 @@ index 37b6a4d..275a996 100644
  
      const uint32_t qwc = m_ioRegisters[channelBase + 0x20u] & 0xFFFFu;
      const uint32_t byteCount = qwc * 16u;
-@@ -1610,33 +2328,52 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+@@ -1610,33 +2330,52 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
          return false;
      }
  
@@ -11066,7 +11820,7 @@ index 37b6a4d..275a996 100644
      m_ioRegisters[channelBase + 0x20u] = 0u;
      m_ioRegisters[channelBase + 0x80u] = (originalSadr + byteCount) & 0x3FF0u;
      completeDmacChannel(channelBase, fromScratchpad ? 8u : 9u);
-@@ -1660,8 +2397,10 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
+@@ -1660,8 +2399,10 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
      queueCompletedDmacCause(cause);
  }
  
@@ -11078,7 +11832,7 @@ index 37b6a4d..275a996 100644
      const bool hadGif = !m_pendingGifTransfers.empty();
      uint32_t observedGifQwc = 0u;
      for (const auto &transfer : m_pendingGifTransfers)
-@@ -1741,6 +2480,8 @@ void PS2Memory::processPendingTransfers()
+@@ -1741,6 +2482,8 @@ void PS2Memory::processPendingTransfers()
              }
          }
      }
@@ -11087,7 +11841,7 @@ index 37b6a4d..275a996 100644
      m_pendingGifTransfers.clear();
  
      const bool hadVif0 = !m_pendingVif0Transfers.empty();
-@@ -1799,14 +2540,17 @@ void PS2Memory::processPendingTransfers()
+@@ -1799,14 +2542,17 @@ void PS2Memory::processPendingTransfers()
              }
          }
      }
@@ -11106,7 +11860,7 @@ index 37b6a4d..275a996 100644
          }
          else if (p.qwc > 0)
          {
-@@ -1824,7 +2568,7 @@ void PS2Memory::processPendingTransfers()
+@@ -1824,7 +2570,7 @@ void PS2Memory::processPendingTransfers()
              if (p.fromScratchpad)
              {
                  uint32_t bytesLeft = sizeBytes;
@@ -11115,7 +11869,7 @@ index 37b6a4d..275a996 100644
                  {
                      if (srcPhys >= PS2_SCRATCHPAD_SIZE)
                          srcPhys = 0;
-@@ -1833,7 +2577,7 @@ void PS2Memory::processPendingTransfers()
+@@ -1833,7 +2579,7 @@ void PS2Memory::processPendingTransfers()
                          chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
                      if (chunk == 0)
                          break;
@@ -11124,7 +11878,7 @@ index 37b6a4d..275a996 100644
                      bytesLeft -= chunk;
                      srcPhys += chunk;
                  }
-@@ -1841,7 +2585,7 @@ void PS2Memory::processPendingTransfers()
+@@ -1841,7 +2587,7 @@ void PS2Memory::processPendingTransfers()
              else
              {
                  uint32_t bytesLeft = sizeBytes;
@@ -11133,7 +11887,7 @@ index 37b6a4d..275a996 100644
                  {
                      if (srcPhys >= PS2_RAM_SIZE)
                          srcPhys = 0;
-@@ -1850,13 +2594,17 @@ void PS2Memory::processPendingTransfers()
+@@ -1850,13 +2596,17 @@ void PS2Memory::processPendingTransfers()
                          chunk = PS2_RAM_SIZE - srcPhys;
                      if (chunk == 0)
                          break;
@@ -11152,7 +11906,7 @@ index 37b6a4d..275a996 100644
      m_pendingVif1Transfers.clear();
  
      if (m_gifArbiter)
-@@ -1896,26 +2644,31 @@ void PS2Memory::processPendingTransfers()
+@@ -1896,26 +2646,31 @@ void PS2Memory::processPendingTransfers()
          m_ioRegisters[VIF0_CHANNEL + 0x00] &= ~0x100u;
          m_ioRegisters[VIF0_CHANNEL + 0x20] = 0;
      }
@@ -11185,7 +11939,7 @@ index 37b6a4d..275a996 100644
      return causes;
  }
  
-@@ -1947,6 +2700,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+@@ -1947,6 +2702,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
  {
      if (!data || sizeBytes < 16)
          return;
@@ -11193,7 +11947,7 @@ index 37b6a4d..275a996 100644
  
      if (pathId == GifPathId::Path3)
      {
-@@ -1971,6 +2725,7 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
+@@ -1971,6 +2727,7 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
  {
      if (!m_rdram || qwCount == 0)
          return;
@@ -11201,7 +11955,7 @@ index 37b6a4d..275a996 100644
      const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
      uint32_t sizeBytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
      uint32_t bytesLeft = sizeBytes;
-@@ -2280,10 +3035,21 @@ int PS2Memory::pollDmaRegisters()
+@@ -2280,10 +3037,21 @@ int PS2Memory::pollDmaRegisters()
  
  uint32_t PS2Memory::readIORegister(uint32_t address)
  {
@@ -11223,7 +11977,7 @@ index 37b6a4d..275a996 100644
          const EeTimer &timer = m_eeTimers[timerIndex];
          switch (timerOffset)
          {
-@@ -2341,6 +3107,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2341,6 +3109,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
  
      if (address == 0x10003020u) // GIF_STAT
      {
@@ -11231,7 +11985,7 @@ index 37b6a4d..275a996 100644
          uint32_t stat = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
          const uint32_t mode = m_ioRegisters.count(0x10003010u) ? m_ioRegisters[0x10003010u] : 0u;
          const uint32_t ctrl = m_ioRegisters.count(0x10003000u) ? m_ioRegisters[0x10003000u] : 0u;
-@@ -2361,6 +3128,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2361,6 +3130,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          {
              if ((address & 0xFF) == 0x00)
              {
@@ -14712,7 +15466,7 @@ index 0000000..44f468e
 +void ps2Vif1TuneWorkerThread() {}
 +#endif
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-index bd75bba..f19e281 100644
+index bd75bba..67d8544 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 @@ -879,7 +879,7 @@ void VU1Interpreter::progressXgkick()
@@ -14724,6 +15478,139 @@ index bd75bba..f19e281 100644
                  tagBytes += static_cast<uint64_t>(nloop) * 16u;
              else
              {
+@@ -1436,12 +1436,14 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
+     case 0x74:
+     case 0x75:
+     case 0x76:
+-    case 0x77:
+     case 0x78:
+     case 0x79:
+     case 0x7A:
+     case 0x7C:
+     case 0x7D:
++    case 0x7E:
++        // EFU (PCSX2 LowerOP_T3_xx): ESADD 70, ERSADD 71, ELENG 72, ERLENG 73, EATANxy 74, EATANxz 75, ESUM 76, ESQRT 78,
++        // ERSQRT 79, ERCPR 7A, ESIN 7C, EATAN 7D, EEXP 7E (77 is invalid)
+         if (m_unit == Unit::VU0)
+         {
+             usage.reserved = true;
+@@ -1455,7 +1457,7 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
+             break;
+         case 0x71:
+         case 0x72:
+-        case 0x77:
++        case 0x79:
+             usage.latency = 18u;
+             break;
+         case 0x73:
+@@ -1463,7 +1465,7 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
+             break;
+         case 0x74:
+         case 0x75:
+-        case 0x7C:
++        case 0x7D:
+             usage.latency = 54u;
+             break;
+         case 0x76:
+@@ -1471,10 +1473,10 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
+         case 0x7A:
+             usage.latency = 12u;
+             break;
+-        case 0x79:
++        case 0x7C:
+             usage.latency = 29u;
+             break;
+-        case 0x7D:
++        case 0x7E:
+             usage.latency = 44u;
+             break;
+         default:
+@@ -1719,6 +1721,12 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+         else
+         {
+             execUpper(decoded.upper);
++            // vf0 is constant. Microcode uses it as a discard destination to keep
++            // only the MAC flags, so the lower instruction must still read (0,0,0,1).
++            m_state.vf[0][0] = 0.0f;
++            m_state.vf[0][1] = 0.0f;
++            m_state.vf[0][2] = 0.0f;
++            m_state.vf[0][3] = 1.0f;
+             execLower(decoded.lower, vuData, dataSize, gs, memory, decoded.upper);
+         }
+ 
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp
+index 94be789..b7be38a 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp
+@@ -723,7 +723,10 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
+                 queueP(sum, 12u);
+                 return;
+             }
+-            case 0x77: // ERSQRT
++            // EFU sub-opcode = (bits 6-10 << 2) | (bits 0-1), matching PCSX2 LowerOP_T3_xx (indices 0x1C-0x1F):
++            // ESADD 70, ERSADD 71, ELENG 72, ERLENG 73, EATANxy 74, EATANxz 75, ESUM 76, (77 invalid), ESQRT 78, ERSQRT 79,
++            // ERCPR 7A, WAITP 7B, ESIN 7C, EATAN 7D, EEXP 7E.
++            case 0x79: // ERSQRT
+             {
+                 const uint32_t component = (instr >> 21) & 3u;
+                 const float value = normalizeOperand(m_state.vf[vfS][component]);
+@@ -744,7 +747,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
+                 queueP(value >= 0.0f ? std::sqrt(value) : value, 12u);
+                 return;
+             }
+-            case 0x79: // ESIN
++            case 0x7C: // ESIN
+             {
+                 const uint32_t component = (instr >> 21) & 3u;
+                 const float value = normalizeOperand(m_state.vf[vfS][component]);
+@@ -760,13 +763,13 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
+             }
+             case 0x7B: // WAITP
+                 return;
+-            case 0x7C: // EATAN
++            case 0x7D: // EATAN
+             {
+                 const uint32_t component = (instr >> 21) & 3u;
+                 queueP(vuEatan(normalizeOperand(m_state.vf[vfS][component])), 54u);
+                 return;
+             }
+-            case 0x7D: // EEXP
++            case 0x7E: // EEXP
+             {
+                 const uint32_t component = (instr >> 21) & 3u;
+                 queueP(vuEexp(normalizeOperand(m_state.vf[vfS][component])), 44u);
+diff --git a/ps2xStudio/CMakeLists.txt b/ps2xStudio/CMakeLists.txt
+index 86cd906..46e6098 100644
+--- a/ps2xStudio/CMakeLists.txt
++++ b/ps2xStudio/CMakeLists.txt
+@@ -32,8 +32,9 @@ FetchContent_Declare(
+ FetchContent_Declare(
+     imgui_file_dialog
+     GIT_REPOSITORY https://github.com/aiekick/ImGuiFileDialog.git
+-    GIT_TAG        master
+-    GIT_SHALLOW    TRUE
++    # Pinned: master changed in late November 2026 and no longer has the FileDialog API GUI.cpp uses
++    # (Display, IsOk, GetFilePathName, Close). This is master as of March 2026 (v0.6.8 and 8 later commits).
++    GIT_TAG        d0e97b2adc3d3452d72c750c7305dc0291acd052
+ )
+ 
+ set(SDL_TEST OFF CACHE BOOL "" FORCE)
+diff --git a/ps2xTest/CMakeLists.txt b/ps2xTest/CMakeLists.txt
+index 5db04b9..963fc34 100644
+--- a/ps2xTest/CMakeLists.txt
++++ b/ps2xTest/CMakeLists.txt
+@@ -47,6 +47,11 @@ target_include_directories(ps2_test_lib PRIVATE
+     ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib
+ )
+ 
++# Test reads ps2recomp/instructions.h by absolute path so it works from any working directory.
++target_compile_definitions(ps2_test_lib PRIVATE
++    PS2X_RECOMP_INCLUDE_DIR="${CMAKE_SOURCE_DIR}/ps2xRecomp/include"
++)
++
+ target_link_libraries(ps2_test_lib PRIVATE
+     ps2_recomp_lib
+     ps2_analyzer_lib
 diff --git a/ps2xTest/include/MiniTest.h b/ps2xTest/include/MiniTest.h
 index 9fc510b..359a47c 100644
 --- a/ps2xTest/include/MiniTest.h
@@ -14760,10 +15647,30 @@ index 9fc510b..359a47c 100644
                  totalTests++;
                  testCase.ClearFailures();
 diff --git a/ps2xTest/src/code_generator_tests.cpp b/ps2xTest/src/code_generator_tests.cpp
-index 463b6cf..6bd91ac 100644
+index 463b6cf..5c13b9b 100644
 --- a/ps2xTest/src/code_generator_tests.cpp
 +++ b/ps2xTest/src/code_generator_tests.cpp
-@@ -191,6 +191,144 @@ void register_code_generator_tests()
+@@ -3,11 +3,19 @@
+ #include "ps2recomp/instructions.h"
+ #include "ps2recomp/ps2_recompiler.h"
+ #include "ps2recomp/types.h"
++#include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <regex>
+ #include <sstream>
+ #include <utility>
++#if defined(_MSC_VER)
++#include <intrin.h>
++#elif defined(USE_SSE2NEON)
++#include "sse2neon.h"
++#else
++#include <immintrin.h>
++#endif
+ 
+ using namespace ps2recomp;
+ 
+@@ -191,6 +199,144 @@ void register_code_generator_tests()
                   "the registration source must use the same unambiguous stub header");
      });
  
@@ -14908,7 +15815,7 @@ index 463b6cf..6bd91ac 100644
      tc.Run("unsigned integer loads use explicit zero extension", [](TestCase &t) {
          CodeGenerator gen({}, {});
          const std::string lbu = gen.translateInstruction(makeIType(0x8F10, OPCODE_LBU, 1, 2, 0x10));
-@@ -628,7 +766,7 @@ void register_code_generator_tests()
+@@ -628,7 +774,7 @@ void register_code_generator_tests()
                    "unresolved JR should not pretend it has a resolved local jump table");
      });
  
@@ -14917,7 +15824,7 @@ index 463b6cf..6bd91ac 100644
          Function func;
          func.name = "unresolved_jalr_fallback";
          func.start = 0x3200;
-@@ -647,14 +785,45 @@ void register_code_generator_tests()
+@@ -647,14 +793,45 @@ void register_code_generator_tests()
          CodeGenerator gen({}, {});
          CodeGenerator::AnalysisResult analysis = gen.collectInternalBranchTargets(func, instructions);
  
@@ -14966,6 +15873,157 @@ index 463b6cf..6bd91ac 100644
      tc.Run("syscall marks the following instruction as a resume entry", [](TestCase &t) {
          // Shape of a real SDK syscall wrapper:
          //   addiu $v1, $zero, <num> ; syscall ; jr $ra ; <delay slot>
+@@ -1266,8 +1443,127 @@ void register_code_generator_tests()
+             }
+         });
+ 
++        tc.Run("MMI halfword shift immediates use sa[3:0]", [](TestCase &t) {
++            CodeGenerator gen({}, {});
++
++            // Inputs and results are the ps2autotests constants and real-PS2 results from
++            // tests/cpu/ee_simd/logic.expected. Words are listed low to high (w0..w3); logic.expected
++            // prints them high to low. Rows marked "derived" are not in logic.expected and follow
++            // the same sa[3:0] rule (PCSX2 and DobieStation also mask with 0xF).
++            constexpr uint32_t kOnes[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}; // -1
++            constexpr uint32_t kOne[4] = {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u};  // C_ONE
++            constexpr uint32_t kS16Min[4] = {0xFFFF8000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}; // C_S16_MIN
++
++            struct HalfwordShiftCase
++            {
++                const char *name;
++                uint8_t function;
++                const uint32_t *input;
++                uint8_t sa;
++                uint32_t expected[4];
++            };
++
++            const std::vector<HalfwordShiftCase> cases = {
++                {"PSLLH", MMI_PSLLH, kOne, 0, {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u}},
++                {"PSLLH", MMI_PSLLH, kOnes, 1, {0xFFFEFFFEu, 0xFFFEFFFEu, 0xFFFEFFFEu, 0xFFFEFFFEu}},
++                {"PSLLH", MMI_PSLLH, kOnes, 15, {0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u}},
++                {"PSLLH", MMI_PSLLH, kOnes, 16, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
++                {"PSLLH", MMI_PSLLH, kOnes, 17, {0xFFFEFFFEu, 0xFFFEFFFEu, 0xFFFEFFFEu, 0xFFFEFFFEu}}, // derived
++                {"PSLLH", MMI_PSLLH, kOnes, 31, {0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u}},
++                {"PSLLH", MMI_PSLLH, kOne, 30, {0x00004000u, 0x00000000u, 0x00000000u, 0x00000000u}},
++                {"PSLLH", MMI_PSLLH, kOne, 31, {0x00008000u, 0x00000000u, 0x00000000u, 0x00000000u}},
++
++                {"PSRLH", MMI_PSRLH, kOne, 0, {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u}},
++                {"PSRLH", MMI_PSRLH, kOnes, 1, {0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu}},
++                {"PSRLH", MMI_PSRLH, kOnes, 15, {0x00010001u, 0x00010001u, 0x00010001u, 0x00010001u}},
++                {"PSRLH", MMI_PSRLH, kOnes, 16, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
++                {"PSRLH", MMI_PSRLH, kOnes, 17, {0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu}}, // derived
++                {"PSRLH", MMI_PSRLH, kOnes, 31, {0x00010001u, 0x00010001u, 0x00010001u, 0x00010001u}},
++                {"PSRLH", MMI_PSRLH, kS16Min, 3, {0x1FFF1000u, 0x1FFF1FFFu, 0x1FFF1FFFu, 0x1FFF1FFFu}},
++
++                {"PSRAH", MMI_PSRAH, kOne, 0, {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u}},
++                {"PSRAH", MMI_PSRAH, kS16Min, 1, {0xFFFFC000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},  // derived
++                {"PSRAH", MMI_PSRAH, kS16Min, 3, {0xFFFFF000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
++                {"PSRAH", MMI_PSRAH, kS16Min, 15, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}}, // derived
++                {"PSRAH", MMI_PSRAH, kS16Min, 16, {0xFFFF8000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}}, // derived
++                {"PSRAH", MMI_PSRAH, kS16Min, 17, {0xFFFFC000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}}, // derived
++                {"PSRAH", MMI_PSRAH, kS16Min, 31, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}}, // derived
++                {"PSRAH", MMI_PSRAH, kOnes, 16, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
++                {"PSRAH", MMI_PSRAH, kOnes, 31, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
++            };
++
++            const std::regex shiftPattern(R"(_mm_(slli|srli|srai)_epi16\(GPR_VEC\(ctx, 5\), (\d+)\))");
++
++            for (const HalfwordShiftCase &item : cases)
++            {
++                Instruction inst{};
++                inst.isMMI = true;
++                inst.opcode = OPCODE_MMI;
++                inst.function = item.function;
++                inst.rd = 3;
++                inst.rt = 5;
++                inst.sa = item.sa;
++
++                const std::string label = std::string(item.name) + " sa " + std::to_string(item.sa);
++                const std::string out = gen.translateInstruction(inst);
++
++                std::smatch match;
++                const bool found = std::regex_search(out, match, shiftPattern);
++                t.IsTrue(found, label + " should emit a 16-bit SSE shift of rt");
++                if (!found)
++                {
++                    continue;
++                }
++
++                // Run the emitted shift on the host to compare it with the PS2 result.
++                const int count = std::stoi(match[2].str());
++                const __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i *>(item.input));
++                __m128i result;
++                if (match[1] == "slli")
++                    result = _mm_slli_epi16(input, count);
++                else if (match[1] == "srli")
++                    result = _mm_srli_epi16(input, count);
++                else
++                    result = _mm_srai_epi16(input, count);
++
++                uint32_t words[4];
++                _mm_storeu_si128(reinterpret_cast<__m128i *>(words), result);
++                for (int i = 0; i < 4; ++i)
++                {
++                    t.Equals(words[i], item.expected[i], label + " word " + std::to_string(i) + " should match the PS2");
++                }
++            }
++        });
++
++        tc.Run("MMI word shift immediates keep all five sa bits", [](TestCase &t) {
++            CodeGenerator gen({}, {});
++
++            const std::vector<std::pair<uint8_t, std::string>> cases = {
++                {MMI_PSLLW, "_mm_slli_epi32(GPR_VEC(ctx, 5), 31)"},
++                {MMI_PSRLW, "_mm_srli_epi32(GPR_VEC(ctx, 5), 31)"},
++                {MMI_PSRAW, "_mm_srai_epi32(GPR_VEC(ctx, 5), 31)"},
++            };
++
++            for (const auto &[function, expected] : cases)
++            {
++                Instruction inst{};
++                inst.isMMI = true;
++                inst.opcode = OPCODE_MMI;
++                inst.function = function;
++                inst.rd = 3;
++                inst.rt = 5;
++                inst.sa = 31;
++
++                const std::string out = gen.translateInstruction(inst);
++                t.IsTrue(out.find(expected) != std::string::npos, expected + " should be emitted for sa 31");
++            }
++        });
++
+         tc.Run("VU0 macro mappings cover all S1/S2 enums", [](TestCase &t) {
+             const std::vector<std::string> candidates = {
++#ifdef PS2X_RECOMP_INCLUDE_DIR
++                std::string(PS2X_RECOMP_INCLUDE_DIR) + "/ps2recomp/instructions.h",
++#endif
+                 "ps2xRecomp/include/ps2recomp/instructions.h",
+                 "../ps2xRecomp/include/ps2recomp/instructions.h",
+                 "../../ps2xRecomp/include/ps2recomp/instructions.h"
+@@ -1339,6 +1635,22 @@ void register_code_generator_tests()
+             t.IsTrue(out.find("ctx->vu0_vf[27]") == std::string::npos, "S1 must not use rs(format) as register index");
+         });
+ 
++        tc.Run("VCALLMSR reads CMSAR0, not vi[27]", [](TestCase &t) {
++            Instruction inst{};
++            inst.opcode = OPCODE_COP2;
++            inst.rs = COP2_CO;
++            inst.rd = VU0_CR_CMSAR0; // "vcallmsr $vi27" encodes control register 27 in the is field
++            inst.function = VU0_S1_VCALLMSR;
++
++            CodeGenerator gen({}, {});
++            std::string out = gen.translateInstruction(inst);
++            printGeneratedCode("VCALLMSR reads CMSAR0, not vi[27]", out);
++
++            t.IsTrue(out.find("ctx->vu0_cmsar0") != std::string::npos, "VCALLMSR should read CMSAR0 where CTC2 stores it");
++            t.IsTrue(out.find("ctx->vi[") == std::string::npos, "VCALLMSR must not index the 16-entry vi array");
++            t.IsTrue(out.find("vu0StartMicroProgram") != std::string::npos, "VCALLMSR should start the microprogram");
++        });
++
+         tc.Run("VU0 S1 q/i forms keep mask and use sa as destination", [](TestCase &t) {
+             Instruction inst{};
+             inst.opcode = OPCODE_COP2;
 diff --git a/ps2xTest/src/pad_input_tests.cpp b/ps2xTest/src/pad_input_tests.cpp
 index 07f9b7a..fd0ff06 100644
 --- a/ps2xTest/src/pad_input_tests.cpp
@@ -15175,7 +16233,7 @@ index 0458a8c..113cc88 100644
          {
              std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
 diff --git a/ps2xTest/src/ps2_memory_tests.cpp b/ps2xTest/src/ps2_memory_tests.cpp
-index 0b22fe0..d170fbe 100644
+index 0b22fe0..0f85d96 100644
 --- a/ps2xTest/src/ps2_memory_tests.cpp
 +++ b/ps2xTest/src/ps2_memory_tests.cpp
 @@ -1,19 +1,83 @@
@@ -15262,7 +16320,148 @@ index 0b22fe0..d170fbe 100644
      uint32_t makeVifCmd(uint8_t opcode, uint8_t num, uint16_t imm)
      {
          return (static_cast<uint32_t>(opcode) << 24) |
-@@ -410,6 +474,447 @@ void register_ps2_memory_tests()
+@@ -59,6 +123,60 @@ namespace
+         std::memcpy(rdram + addr, &value, sizeof(value));
+     }
+ 
++    uint32_t readU32(const uint8_t *rdram, uint32_t addr)
++    {
++        uint32_t value = 0u;
++        std::memcpy(&value, rdram + addr, sizeof(value));
++        return value;
++    }
++
++    void writeU32(uint8_t *rdram, uint32_t addr, uint32_t value)
++    {
++        std::memcpy(rdram + addr, &value, sizeof(value));
++    }
++
++    // Game-side DMA-tag close: pad to a qword, then one whole-word addu of ((cur - tag) >> 4) - 1.
++    void closeOpenDmaTagLikeGame(uint8_t *rdram, uint32_t stateAddr)
++    {
++        uint32_t currentAddr = readU32(rdram, stateAddr);
++        while ((currentAddr & 0xCu) != 0u)
++        {
++            writeU32(rdram, currentAddr, 0u);
++            currentAddr += 4u;
++        }
++
++        const uint32_t tagAddr = readU32(rdram, stateAddr + 8u);
++        if (tagAddr != 0u)
++        {
++            const int32_t qwcAdd = (static_cast<int32_t>(currentAddr - tagAddr) >> 4) - 1;
++            const uint32_t word0 = static_cast<uint32_t>(static_cast<int32_t>(readU32(rdram, tagAddr)) + qwcAdd);
++            writeU32(rdram, tagAddr, word0);
++        }
++
++        writeU32(rdram, stateAddr + 8u, 0u);
++        writeU32(rdram, stateAddr, currentAddr);
++    }
++
++    // Open CNT at base, GIF tag at base+0x10, cur at base+0x20. gifPtrOffset is pk+20 (VIF) or pk+12 (GIF).
++    void plantOpenCntPacket(uint8_t *rdram,
++                            uint32_t stateAddr,
++                            uint32_t baseAddr,
++                            uint32_t gifPtrOffset,
++                            uint32_t word0 = 0x10000000u)
++    {
++        std::memset(rdram + stateAddr, 0, 32u);
++        std::memset(rdram + baseAddr, 0, 0x80u);
++        const uint32_t currentAddr = baseAddr + 0x20u;
++        const uint32_t gifPtr = baseAddr + 0x10u;
++        writeU32(rdram, stateAddr + 0u, currentAddr);
++        writeU32(rdram, stateAddr + 4u, baseAddr);
++        writeU32(rdram, stateAddr + 8u, baseAddr);
++        writeU32(rdram, stateAddr + gifPtrOffset, gifPtr);
++        writeU32(rdram, baseAddr, word0);
++        writeU64(rdram, baseAddr + 0x10u, 0x1000000000008000ull);
++        writeU64(rdram, baseAddr + 0x18u, 0xEull);
++    }
++
+     uint64_t makeGifTag(uint16_t nloop, uint8_t flg, uint8_t nreg, bool eop);
+ 
+     uint64_t makeBitbltbuf(uint32_t dbp, uint32_t dbw, uint32_t dpsm)
+@@ -159,6 +277,79 @@ void register_ps2_memory_tests()
+ {
+     MiniTest::Case("PS2Memory", [](TestCase &tc)
+     {
++        tc.Run("EE LQ/SQ (read128/write128) ignore the low 4 bits of the address", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++
++            // Sony's libc memcpy (sub_003553F0 in MOH:Vanguard) loads unaligned
++            // sources with LQ from src+0x00/0x10/0x20/0x30 and repairs the
++            // lanes with QFSRV — that only works because EE LQ/SQ truncate the
++            // effective address to 16-byte alignment instead of faulting.
++            alignas(16) uint8_t pattern[32];
++            for (uint32_t i = 0; i < sizeof(pattern); ++i)
++            {
++                pattern[i] = static_cast<uint8_t>(i);
++            }
++            mem.write128(0x00002000u, _mm_loadu_si128(reinterpret_cast<const __m128i *>(pattern)));
++            mem.write128(0x00002010u, _mm_loadu_si128(reinterpret_cast<const __m128i *>(pattern + 16)));
++
++            __m128i got = mem.read128(0x00002008u);
++            alignas(16) uint8_t gotBytes[16];
++            _mm_storeu_si128(reinterpret_cast<__m128i *>(gotBytes), got);
++            t.IsTrue(std::memcmp(gotBytes, pattern, 16) == 0,
++                     "read128 at +8 should return the 16 bytes at the aligned base (EE LQ ignores addr[3:0])");
++
++            mem.write128(0x00002008u, _mm_setzero_si128());
++            alignas(16) uint8_t after[32];
++            std::memcpy(after, mem.getRDRAM() + 0x2000u, sizeof(after));
++            alignas(16) uint8_t zeros[16] = {};
++            t.IsTrue(std::memcmp(after, zeros, 16) == 0, "write128 at +8 should land on the aligned base");
++            t.IsTrue(std::memcmp(after + 16, pattern + 16, 16) == 0, "write128 at +8 must not touch the next quadword");
++        });
++
++        tc.Run("Ps2FastRead128/Ps2FastWrite128 (gen fast path) truncate to 16-byte alignment", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            uint8_t *rdram = mem.getRDRAM();
++            t.IsTrue(rdram != nullptr, "RDRAM should be allocated");
++
++            alignas(16) uint8_t pattern[32];
++            for (uint32_t i = 0; i < sizeof(pattern); ++i)
++            {
++                pattern[i] = static_cast<uint8_t>(0x40u + i);
++            }
++            std::memcpy(rdram + 0x3000u, pattern, sizeof(pattern));
++
++            // Vanguard regression: LQ $t0, 0($a1) with $a1 = ...8 must read the
++            // aligned quadword below, otherwise the QFSRV repair copies the
++            // stream-manager BRGR blob 8 bytes late and its reload underflows.
++            __m128i got = Ps2FastRead128(rdram, 0x3008u);
++            alignas(16) uint8_t gotBytes[16];
++            _mm_storeu_si128(reinterpret_cast<__m128i *>(gotBytes), got);
++            t.IsTrue(std::memcmp(gotBytes, pattern, 16) == 0,
++                     "fast read128 at +8 should return the aligned base quadword");
++
++            Ps2FastWrite128(rdram, 0x3008u, _mm_setzero_si128());
++            alignas(16) uint8_t after[32];
++            std::memcpy(after, rdram + 0x3000u, sizeof(after));
++            alignas(16) uint8_t zeros[16] = {};
++            t.IsTrue(std::memcmp(after, zeros, 16) == 0, "fast write128 at +8 should land on the aligned base");
++            t.IsTrue(std::memcmp(after + 16, pattern + 16, 16) == 0, "fast write128 at +8 must not touch the next quadword");
++        });
++
++        tc.Run("all four VU memories take the special-address path", [](TestCase &t)
++        {
++            t.IsTrue(PS2Runtime::isSpecialAddress(0x11000000u), "VU0 code memory must not be treated as RAM");
++            t.IsTrue(PS2Runtime::isSpecialAddress(0x11000FF0u), "end of VU0 code memory must not be treated as RAM");
++            t.IsTrue(PS2Runtime::isSpecialAddress(0x11004000u), "VU0 data memory must not be treated as RAM");
++            t.IsTrue(PS2Runtime::isSpecialAddress(0x11008000u), "VU1 code memory must not be treated as RAM");
++            t.IsTrue(PS2Runtime::isSpecialAddress(0x1100C000u), "VU1 data memory must not be treated as RAM");
++            t.IsTrue(PS2Runtime::isSpecialAddress(0x1100FFF0u), "end of VU1 data memory must not be treated as RAM");
++            t.IsFalse(PS2Runtime::isSpecialAddress(0x01000000u), "main RAM at 16 MB is ordinary RAM");
++        });
++
+         tc.Run("uncached aliases map to same RDRAM bytes", [](TestCase &t)
+         {
+             PS2Memory mem;
+@@ -410,6 +601,447 @@ void register_ps2_memory_tests()
              t.IsTrue(matches, "MPG num=0 should copy 2048 bytes into VU1 code memory");
          });
  
@@ -15710,7 +16909,7 @@ index 0b22fe0..d170fbe 100644
          tc.Run("VIF UNPACK num zero uploads 256 vectors", [](TestCase &t)
          {
              PS2Memory mem;
-@@ -812,6 +1317,7 @@ void register_ps2_memory_tests()
+@@ -812,6 +1444,7 @@ void register_ps2_memory_tests()
              mem.setVu1MscalCallback([&](uint32_t startPC, uint32_t top, uint32_t itop)
              {
                  mscalCalls.push_back({startPC, top, itop});
@@ -15718,7 +16917,223 @@ index 0b22fe0..d170fbe 100644
              });
  
              const uint32_t offsetCmd = makeVifCmd(0x02u, 0u, 0x0022u);
-@@ -1723,6 +2229,49 @@ void register_ps2_memory_tests()
+@@ -1576,7 +2209,7 @@ void register_ps2_memory_tests()
+                      "tag high-half VIFcodes must stay hidden when CHCR.TTE is clear");
+         });
+ 
+-        tc.Run("VIF1 packet builders keep chain qwc live before terminate", [](TestCase &t)
++        tc.Run("VIF1 packet builders store chain qwc on terminate", [](TestCase &t)
+         {
+             PS2Memory mem;
+             t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+@@ -1619,7 +2252,15 @@ void register_ps2_memory_tests()
+ 
+             uint32_t dmaTagWord = 0u;
+             std::memcpy(&dmaTagWord, rdram + kBaseAddr, sizeof(dmaTagWord));
+-            t.Equals(dmaTagWord & 0xFFFFu, 1u, "live packet head qwc should reflect one qword before terminate");
++            t.Equals(dmaTagWord & 0xFFFFu, 0u, "open CNT qwc stays 0 until terminate");
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kStateAddr);
++            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
++
++            std::memcpy(&dmaTagWord, rdram + kBaseAddr, sizeof(dmaTagWord));
++            t.Equals(dmaTagWord & 0xFFFFu, 1u, "terminate addu stores one qword of DIRECT payload");
++            t.Equals(dmaTagWord & 0xFFFF0000u, 0x10000000u, "terminate addu keeps the CNT id");
+ 
+             std::vector<std::vector<uint8_t>> captured;
+             mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+@@ -1634,18 +2275,181 @@ void register_ps2_memory_tests()
+             mem.processPendingTransfers();
+ 
+             t.Equals(captured.size(), static_cast<size_t>(1u), "live VIF1 packet should emit one GIF packet");
+-            t.Equals(captured[0].size(), static_cast<size_t>(16u), "live VIF1 packet should emit one qword");
+-
+-            bool payloadOk = true;
+-            for (uint32_t i = 0; i < 16u; ++i)
++            if (!captured.empty())
+             {
+-                if (captured[0][i] != static_cast<uint8_t>(0x30u + i))
++                t.Equals(captured[0].size(), static_cast<size_t>(16u), "live VIF1 packet should emit one qword");
++
++                bool payloadOk = true;
++                for (uint32_t i = 0; i < 16u; ++i)
+                 {
+-                    payloadOk = false;
+-                    break;
++                    if (captured[0][i] != static_cast<uint8_t>(0x30u + i))
++                    {
++                        payloadOk = false;
++                        break;
++                    }
+                 }
++                t.IsTrue(payloadOk, "live VIF1 packet payload should reach the GIF callback");
++            }
++        });
++
++        tc.Run("stub AddGsAD plus a game-side ADD close stores qwc once", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            uint8_t *rdram = mem.getRDRAM();
++
++            constexpr uint32_t kVifState = 0x00028000u;
++            constexpr uint32_t kVifBase = 0x00028100u;
++            plantOpenCntPacket(rdram, kVifState, kVifBase, 20u);
++
++            R5900Context ctx{};
++            setRegU32(ctx, 4, kVifState);
++            setRegU32(ctx, 5, 0x3Fu);
++            ps2_stubs::sceVif1PkAddGsAD(rdram, &ctx, nullptr);
++            t.Equals(readU32(rdram, kVifBase), 0x10000000u, "VIF AddGsAD must not write the DMA tag");
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kVifState);
++            ps2_stubs::sceVif1PkCloseGifTag(rdram, &ctx, nullptr);
++            t.Equals(readU32(rdram, kVifBase), 0x10000000u, "VIF CloseGifTag must not write the DMA tag");
++
++            closeOpenDmaTagLikeGame(rdram, kVifState);
++            t.Equals(readU32(rdram, kVifBase), 0x10000002u, "game ADD after one VIF A+D stores qwc 2");
++            t.Equals(readU32(rdram, kVifBase + 0x10u), 0x00008001u, "VIF giftag nloop is 1");
++            t.Equals(readU32(rdram, kVifBase + 0x14u), 0x10000000u, "VIF giftag keeps nreg and EOP");
++
++            constexpr uint32_t kGifState = 0x00028200u;
++            constexpr uint32_t kGifBase = 0x00028300u;
++            plantOpenCntPacket(rdram, kGifState, kGifBase, 12u);
++            for (uint32_t i = 0u; i < 4u; ++i)
++            {
++                std::memset(&ctx, 0, sizeof(ctx));
++                setRegU32(ctx, 4, kGifState);
++                setRegU32(ctx, 5, 0x3Fu);
++                ps2_stubs::sceGifPkAddGsAD(rdram, &ctx, nullptr);
+             }
+-            t.IsTrue(payloadOk, "live VIF1 packet payload should reach the GIF callback");
++            t.Equals(readU32(rdram, kGifBase), 0x10000000u, "GIF AddGsAD must not write the DMA tag");
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kGifState);
++            ps2_stubs::sceGifPkCloseGifTag(rdram, &ctx, nullptr);
++            t.Equals(readU32(rdram, kGifBase), 0x10000000u, "GIF CloseGifTag must not write the DMA tag");
++
++            closeOpenDmaTagLikeGame(rdram, kGifState);
++            t.Equals(readU32(rdram, kGifBase), 0x10000005u, "game ADD after four GIF A+D stores qwc 5");
++            t.Equals(readU32(rdram, kGifBase + 0x10u), 0x00008004u, "GIF giftag nloop is 4");
++            t.Equals(readU32(rdram, kGifBase + 0x14u), 0x10000000u, "GIF giftag keeps nreg and EOP");
++
++            constexpr uint32_t kTermState = 0x00028400u;
++            constexpr uint32_t kTermBase = 0x00028500u;
++            plantOpenCntPacket(rdram, kTermState, kTermBase, 20u);
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kTermState);
++            setRegU32(ctx, 5, 0x3Fu);
++            ps2_stubs::sceVif1PkAddGsAD(rdram, &ctx, nullptr);
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kTermState);
++            ps2_stubs::sceVif1PkCloseGifTag(rdram, &ctx, nullptr);
++            t.Equals(readU32(rdram, kTermBase), 0x10000000u, "stubs leave qwc 0 for the stubbed terminate");
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kTermState);
++            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
++            t.Equals(readU32(rdram, kTermBase), 0x10000002u, "stub terminate stores qwc 2 once");
++            t.Equals(::getRegU32(&ctx, 2), kTermBase + 0x30u, "stub terminate returns cur");
++            t.Equals(readU32(rdram, kTermState + 8u), 0u, "stub terminate clears the open-tag pointer");
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kTermState);
++            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
++            t.Equals(readU32(rdram, kTermBase), 0x10000002u, "a second terminate does not add again");
++        });
++
++        tc.Run("VIF1 Cnt closed before data keeps qwc at zero", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            uint8_t *rdram = mem.getRDRAM();
++
++            constexpr uint32_t kStateAddr = 0x00028600u;
++            constexpr uint32_t kBaseAddr = 0x00028700u;
++            std::memset(rdram + kStateAddr, 0, 0x200u);
++
++            R5900Context ctx{};
++            setRegU32(ctx, 4, kStateAddr);
++            setRegU32(ctx, 5, kBaseAddr);
++            ps2_stubs::sceVif1PkInit(rdram, &ctx, nullptr);
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kStateAddr);
++            setRegU32(ctx, 5, 0u);
++            ps2_stubs::sceVif1PkCnt(rdram, &ctx, nullptr);
++
++            t.Equals(readU32(rdram, kStateAddr), kBaseAddr + 8u, "VIF Cnt leaves cur 8 bytes past the tag");
++            t.Equals(readU32(rdram, kStateAddr + 8u), kBaseAddr, "VIF Cnt points pk+8 at the tag");
++            t.Equals(readU32(rdram, kBaseAddr), 0x10000000u, "VIF Cnt opens CNT with qwc 0");
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kStateAddr);
++            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
++
++            t.Equals(readU32(rdram, kBaseAddr), 0x10000000u,
++                     "pad to the next qword makes the addu 0, not a wrap to 0x0FFFFFFF");
++            t.Equals(::getRegU32(&ctx, 2), kBaseAddr + 16u, "terminate returns the padded cur");
++            t.Equals(readU32(rdram, kStateAddr + 8u), 0u, "terminate clears pk+8");
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kStateAddr);
++            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
++            t.Equals(readU32(rdram, kBaseAddr), 0x10000000u, "a second terminate leaves the closed tag");
++        });
++
++        tc.Run("terminate addu wraps an empty open tag to 0x0FFFFFFF", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            uint8_t *rdram = mem.getRDRAM();
++
++            constexpr uint32_t kStateAddr = 0x00028800u;
++            constexpr uint32_t kBaseAddr = 0x00028900u;
++            std::memset(rdram + kStateAddr, 0, 32u);
++            std::memset(rdram + kBaseAddr, 0, 16u);
++            writeU32(rdram, kStateAddr, kBaseAddr);
++            writeU32(rdram, kStateAddr + 4u, kBaseAddr);
++            writeU32(rdram, kStateAddr + 8u, kBaseAddr);
++            writeU32(rdram, kBaseAddr, 0x10000000u);
++
++            R5900Context ctx{};
++            setRegU32(ctx, 4, kStateAddr);
++            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
++
++            t.Equals(readU32(rdram, kBaseAddr), 0x0FFFFFFFu,
++                     "cur still on the tag addu's -1 through the whole word");
++            t.Equals(readU32(rdram, kStateAddr + 8u), 0u, "the wrap close still clears pk+8");
++
++            std::memset(&ctx, 0, sizeof(ctx));
++            setRegU32(ctx, 4, kStateAddr);
++            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
++            t.Equals(readU32(rdram, kBaseAddr), 0x0FFFFFFFu, "a second terminate does not add again");
++        });
++
++        tc.Run("terminate addu adds to a preloaded qwc", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            uint8_t *rdram = mem.getRDRAM();
++
++            constexpr uint32_t kStateAddr = 0x00028A00u;
++            constexpr uint32_t kBaseAddr = 0x00028B00u;
++            plantOpenCntPacket(rdram, kStateAddr, kBaseAddr, 20u, 0x10000003u);
++
++            R5900Context ctx{};
++            setRegU32(ctx, 4, kStateAddr);
++            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
++
++            t.Equals(readU32(rdram, kBaseAddr), 0x10000004u,
++                     "one qword past the tag adds 1 to the preloaded low half");
+         });
+ 
+         tc.Run("VIF1 DMA chain latches terminal tag bits in CHCR", [](TestCase &t)
+@@ -1723,6 +2527,49 @@ void register_ps2_memory_tests()
              t.IsTrue(secondQwOk, "END payload should follow CALL payload");
          });
  
@@ -15768,7 +17183,7 @@ index 0b22fe0..d170fbe 100644
          tc.Run("GIF DMA chain RET transfers payload and resumes after CALL", [](TestCase &t)
          {
              PS2Memory mem;
-@@ -2138,9 +2687,10 @@ void register_ps2_memory_tests()
+@@ -2138,9 +2985,10 @@ void register_ps2_memory_tests()
              gs.writeRegister(GS_REG_TRXDIR, 0ull);
  
              std::vector<uint8_t> packet;
@@ -15780,7 +17195,7 @@ index 0b22fe0..d170fbe 100644
              for (uint32_t i = 0; i < 16u; ++i)
              {
                  packet.push_back(static_cast<uint8_t>(0xA0u + i));
-@@ -2194,6 +2744,7 @@ void register_ps2_memory_tests()
+@@ -2194,6 +3042,7 @@ void register_ps2_memory_tests()
              appendU64(packet, GS_REG_TEXA);
              appendU64(packet, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
              appendU64(packet, 0ull);
@@ -15789,10 +17204,76 @@ index 0b22fe0..d170fbe 100644
                  packet.push_back(static_cast<uint8_t>(0xC0u + i));
  
 diff --git a/ps2xTest/src/ps2_recompiler_tests.cpp b/ps2xTest/src/ps2_recompiler_tests.cpp
-index 86e5e3f..15e4e0d 100644
+index 86e5e3f..3b7c812 100644
 --- a/ps2xTest/src/ps2_recompiler_tests.cpp
 +++ b/ps2xTest/src/ps2_recompiler_tests.cpp
-@@ -286,7 +286,7 @@ static bool writeMinimalMipsElfWithAddressTakenCallbacks(const std::filesystem::
+@@ -270,6 +270,65 @@ static bool writeMinimalMipsElfWithUnmappedEntryHint(const std::filesystem::path
+     return writer.save(elfPath.string());
+ }
+ 
++static bool writeMinimalMipsElfWithStandaloneEntryBlock(const std::filesystem::path &elfPath)
++{
++    ELFIO::elfio writer;
++    writer.create(ELFIO::ELFCLASS32, ELFIO::ELFDATA2LSB);
++    writer.set_os_abi(ELFIO::ELFOSABI_NONE);
++    writer.set_type(ELFIO::ET_EXEC);
++    writer.set_machine(ELFIO::EM_MIPS);
++    writer.set_entry(0x00100000u);
++
++    ELFIO::section *text = writer.sections.add(".text");
++    text->set_type(ELFIO::SHT_PROGBITS);
++    text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
++    text->set_addr_align(4);
++    text->set_address(0x00100000u);
++
++    const std::array<uint32_t, 8> textWords = {
++        0x0C040004u, // entry_00100000: jal 0x00100010
++        0x00000000u, // nop
++        0x03E00008u, // jr $ra (the JAL return address, 0x00100008, is a resume point)
++        0x00000000u, // nop
++        0x03E00008u, // callee at 0x00100010: jr $ra
++        0x00000000u, // nop
++        0x03E00008u, // other at 0x00100018: jr $ra
++        0x00000000u  // nop
++    };
++    text->set_data(reinterpret_cast<const char *>(textWords.data()),
++                   static_cast<ELFIO::Elf_Word>(textWords.size() * sizeof(uint32_t)));
++
++    ELFIO::section *strtab = writer.sections.add(".strtab");
++    strtab->set_type(ELFIO::SHT_STRTAB);
++    strtab->set_addr_align(1);
++
++    ELFIO::section *symtab = writer.sections.add(".symtab");
++    symtab->set_type(ELFIO::SHT_SYMTAB);
++    symtab->set_info(1);
++    symtab->set_link(strtab->get_index());
++    symtab->set_addr_align(4);
++    symtab->set_entry_size(writer.get_default_entry_size(ELFIO::SHT_SYMTAB));
++
++    ELFIO::symbol_section_accessor symbols(writer, symtab);
++    ELFIO::string_section_accessor strings(strtab);
++    symbols.add_symbol(strings, "", 0, 0,
++                       ELFIO::STB_LOCAL, ELFIO::STT_NOTYPE, 0, ELFIO::SHN_UNDEF);
++    symbols.add_symbol(strings, "entry_00100000", 0x00100000u, 0x10u,
++                       ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
++    symbols.add_symbol(strings, "callee", 0x00100010u, 8u,
++                       ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
++    symbols.add_symbol(strings, "other", 0x00100018u, 8u,
++                       ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
++
++    ELFIO::segment *textSegment = writer.segments.add();
++    textSegment->set_type(ELFIO::PT_LOAD);
++    textSegment->set_flags(ELFIO::PF_R | ELFIO::PF_X);
++    textSegment->set_align(0x1000);
++    textSegment->add_section_index(text->get_index(), text->get_addr_align());
++
++    return writer.save(elfPath.string());
++}
++
+ static bool writeMinimalMipsElfWithAddressTakenCallbacks(const std::filesystem::path &elfPath,
+                                                          bool includePartialDwarf = false)
+ {
+@@ -286,7 +345,7 @@ static bool writeMinimalMipsElfWithAddressTakenCallbacks(const std::filesystem::
      text->set_addr_align(4);
      text->set_address(0x00100000u);
  
@@ -15801,7 +17282,7 @@ index 86e5e3f..15e4e0d 100644
      textWords[0] = 0x3C040010u;  // lui a0,0x10
      textWords[1] = 0xAC800000u;  // sw zero,0(a0)
      textWords[2] = 0x0C040008u;  // jal 0x00100020 (callback registrar)
-@@ -519,6 +519,27 @@ static bool writeMinimalMipsElfWithAddressTakenCallbacks(const std::filesystem::
+@@ -519,6 +578,27 @@ static bool writeMinimalMipsElfWithAddressTakenCallbacks(const std::filesystem::
      textWords[373] = 0x03E00008u; // jr ra
      textWords[374] = 0x27BD0010u; // addiu sp,sp,0x10 (delay slot)
  
@@ -15829,7 +17310,7 @@ index 86e5e3f..15e4e0d 100644
      text->set_data(reinterpret_cast<const char *>(textWords.data()),
                     static_cast<ELFIO::Elf_Word>(textWords.size() * sizeof(uint32_t)));
  
-@@ -551,9 +572,22 @@ static bool writeMinimalMipsElfWithAddressTakenCallbacks(const std::filesystem::
+@@ -551,9 +631,22 @@ static bool writeMinimalMipsElfWithAddressTakenCallbacks(const std::filesystem::
      data->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_WRITE);
      data->set_addr_align(4);
      data->set_address(0x00201000u);
@@ -15853,7 +17334,7 @@ index 86e5e3f..15e4e0d 100644
      data->set_data(reinterpret_cast<const char *>(singletonCallbacks.data()),
                     static_cast<ELFIO::Elf_Word>(singletonCallbacks.size() * sizeof(uint32_t)));
  
-@@ -1331,6 +1365,43 @@ void register_ps2_recompiler_tests()
+@@ -1331,6 +1424,43 @@ void register_ps2_recompiler_tests()
              std::filesystem::remove(configPath, removeError);
          });
  
@@ -15897,7 +17378,104 @@ index 86e5e3f..15e4e0d 100644
          tc.Run("config manager loads modern and legacy guest entry hints", [](TestCase &t) {
              const auto uniqueSuffix = std::to_string(
                  static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
-@@ -1621,6 +1692,20 @@ void register_ps2_recompiler_tests()
+@@ -1412,6 +1542,45 @@ void register_ps2_recompiler_tests()
+             std::filesystem::remove_all(tempRoot, removeError);
+         });
+ 
++        tc.Run("standalone entry_ blocks register resume points for their JAL return addresses", [](TestCase &t) {
++            const std::string uniqueSuffix =
++                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
++            const std::filesystem::path tempRoot =
++                std::filesystem::temp_directory_path() / ("ps2recomp-standalone-entry-" + uniqueSuffix);
++            const std::filesystem::path elfPath = tempRoot / "standalone-entry.elf";
++            const std::filesystem::path configPath = tempRoot / "standalone-entry.toml";
++            const std::filesystem::path outputPath = tempRoot / "output";
++            std::filesystem::create_directories(tempRoot);
++
++            const bool elfWritten = writeMinimalMipsElfWithStandaloneEntryBlock(elfPath);
++            const bool configWritten = writeRecompilerTestConfig(configPath, elfPath, outputPath, {});
++            t.IsTrue(elfWritten && configWritten,
++                     "standalone entry block regression inputs should be generated");
++
++            if (elfWritten && configWritten)
++            {
++                PS2Recompiler recompiler(configPath.string());
++                t.IsTrue(recompiler.initialize(),
++                         "standalone entry block config should initialize");
++                t.IsTrue(recompiler.recompile(),
++                         "standalone entry block should recompile");
++                recompiler.generateOutput();
++
++                // entry_00100000 is not nested inside any other function, so a thread switched out inside its
++                // JAL must be able to resume at the return address (0x100008) through the registered owner.
++                const std::filesystem::path registrationPath = outputPath / "register_functions.cpp";
++                std::ifstream registrationFile(registrationPath);
++                const std::string registration{
++                    std::istreambuf_iterator<char>(registrationFile),
++                    std::istreambuf_iterator<char>()};
++                t.IsTrue(registration.find("// 0x100008") != std::string::npos,
++                         "JAL return address inside a standalone entry_ block should be registered as a resume point");
++            }
++
++            std::error_code removeError;
++            std::filesystem::remove_all(tempRoot, removeError);
++        });
++
+         tc.Run("elf parser ignores STT_FUNC symbols in non-executable sections", [](TestCase &t) {
+             const auto uniqueSuffix = std::to_string(
+                 static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
+@@ -1556,6 +1725,50 @@ void register_ps2_recompiler_tests()
+             std::filesystem::remove(mapPath, removeError);
+         });
+ 
++        tc.Run("ghidra map skips entries whose start is not 4-byte aligned", [](TestCase &t) {
++            // Issue #171: one odd entry (Gran Turismo 4 had FUN_0100015e) made the whole recompile fail later
++            // with "Unaligned function table entry".
++            const auto uniqueSuffix = std::to_string(
++                static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
++            const std::filesystem::path elfPath =
++                std::filesystem::temp_directory_path() / ("ps2recomp-ghidra-unaligned-" + uniqueSuffix + ".elf");
++            const std::filesystem::path mapPath =
++                std::filesystem::temp_directory_path() / ("ps2recomp-ghidra-unaligned-" + uniqueSuffix + ".csv");
++
++            const bool writeOk = writeMinimalMipsElfWithJalFallbackTarget(elfPath);
++            t.IsTrue(writeOk, "temporary ELF should be generated");
++            if (!writeOk)
++            {
++                return;
++            }
++
++            ElfParser parser(elfPath.string());
++            const bool parseOk = parser.parse();
++            t.IsTrue(parseOk, "generated ELF should parse");
++
++            {
++                std::ofstream mapFile(mapPath);
++                mapFile << "name,start,end,size\n";
++                mapFile << "FUN_00100000,0x00100000,0x00100010,0x10\n";
++                mapFile << "FUN_00100006,0x00100006,0x00100010,0xa\n";
++            }
++
++            const bool mapLoaded = parseOk && parser.loadGhidraFunctionMap(mapPath.string());
++            t.IsTrue(mapLoaded, "ghidra map should still load its aligned entries");
++
++            const auto functions = parser.extractFunctions();
++            const bool hasAligned = std::any_of(functions.begin(), functions.end(),
++                                                [](const Function &fn) { return fn.start == 0x00100000u; });
++            const bool hasUnaligned = std::any_of(functions.begin(), functions.end(),
++                                                  [](const Function &fn) { return (fn.start & 3u) != 0u; });
++            t.IsTrue(hasAligned, "the aligned map entry should become a function");
++            t.IsFalse(hasUnaligned, "an unaligned map entry must not become a function");
++
++            std::error_code removeError;
++            std::filesystem::remove(elfPath, removeError);
++            std::filesystem::remove(mapPath, removeError);
++        });
++
+         tc.Run("elf parser discovers address-taken callbacks in stripped ELFs", [](TestCase &t) {
+             const auto uniqueSuffix = std::to_string(
+                 static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
+@@ -1621,6 +1834,20 @@ void register_ps2_recompiler_tests()
                        "a data pointer must not split a function at a control-transfer delay slot");
              t.IsFalse(hasStart(0x00100300u),
                        "an isolated data pointer or non-callback code materialization must not become a function");
@@ -16297,6 +17875,194 @@ index 4261bfa..f7a1739 100644
          });
      });
  }
+diff --git a/ps2xTest/src/ps2_runtime_io_tests.cpp b/ps2xTest/src/ps2_runtime_io_tests.cpp
+index 4f979be..09a4c16 100644
+--- a/ps2xTest/src/ps2_runtime_io_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_io_tests.cpp
+@@ -742,5 +742,43 @@ void register_ps2_runtime_io_tests()
+             t.Equals(std::memcmp(test.rdram.data() + bufAddr, "cd-image", 8), 0,
+                      "sceCdRead should copy sector data from the configured image");
+         });
++
++        tc.Run("libc fseek sign-extends negative guest offsets", [](TestCase &t)
++        {
++            TestContext test;
++            const auto path = test.paths.base / "seek.bin";
++            std::ofstream(path, std::ios::binary) << "ABCD";
++            auto *ram = test.rdram.data();
++            auto &ctx = test.ctx;
++            writeGuestString(ram, GUEST_STRING_AREA_START, path.string());
++            writeGuestString(ram, GUEST_BUFFER_AREA_START, "rb");
++            setRegU32(ctx, 4, GUEST_STRING_AREA_START);
++            setRegU32(ctx, 5, GUEST_BUFFER_AREA_START);
++            ps2_stubs::fopen(ram, &ctx, &test.runtime);
++            const uint32_t handle = getRegU32(&ctx, 2);
++            if (!handle)
++            {
++                t.Fail("fopen should open the test file");
++                return;
++            }
++
++            setRegU32(ctx, 4, handle);
++            setRegU32(ctx, 5, 0xFFFFFFFFu); // Guest long: -1
++            setRegU32(ctx, 6, PS2_FIO_SEEK_END);
++            ps2_stubs::fseek(ram, &ctx, &test.runtime);
++            t.Equals(getRegS32(&ctx, 2), 0, "fseek should succeed");
++
++            // Seeking past EOF may also succeed, so check the byte at the new position.
++            setRegU32(ctx, 4, GUEST_BUFFER_AREA_START);
++            setRegU32(ctx, 5, 1u);
++            setRegU32(ctx, 6, 1u);
++            setRegU32(ctx, 7, handle);
++            ps2_stubs::fread(ram, &ctx, &test.runtime);
++            t.Equals(getRegU32(&ctx, 2), 1u, "fread should read one byte, not hit EOF");
++            t.Equals(ram[GUEST_BUFFER_AREA_START], 'D', "fseek(-1, SEEK_END) should land on the last byte");
++
++            setRegU32(ctx, 4, handle);
++            ps2_stubs::fclose(ram, &ctx, &test.runtime);
++        });
+     });
+ }
+diff --git a/ps2xTest/src/ps2_runtime_kernel_tests.cpp b/ps2xTest/src/ps2_runtime_kernel_tests.cpp
+index 63b12d9..b9572e9 100644
+--- a/ps2xTest/src/ps2_runtime_kernel_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_kernel_tests.cpp
+@@ -32,6 +32,8 @@ namespace
+     constexpr int KE_RELEASE_WAIT = -418;
+     constexpr uint32_t K_SEMA_WAIT_READY_ADDR = 0x1900u;
+ 
++    constexpr int THS_RUN = 0x01;
++    constexpr int THS_READY = 0x02;
+     constexpr int THS_WAIT = 0x04;
+     constexpr int THS_SUSPEND = 0x08;
+     constexpr int THS_WAITSUSPEND = 0x0C;
+@@ -668,6 +670,29 @@ void register_ps2_runtime_kernel_tests()
+                       "the scheduler must publish guest execution only around the active guest call");
+         });
+ 
++        tc.Run("terminating a thread restores its initial priority", [](TestCase &t)
++        {
++            // Real hardware (ps2autotests tests/kernel/ee/thread/terminate.expected and exit.expected):
++            // a thread whose priority was changed is back at its initial priority once dormant.
++            TestEnv env;
++            EeScheduler &ee = env.runtime.eeScheduler();
++            ee.reset(env.rdram.data(), env.ctx);
++            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
++
++            const int id = ee.createThread(EeThreadCreateParams{0u, K_SCHED_HIGH, 0x24000u, 0x800u,
++                                                                 0u, 50, 0u});
++            t.Equals(ee.startThread(id, 0u, env.ctx, false), KE_OK, "StartThread should make the thread ready");
++            int oldPriority = 0;
++            t.Equals(ee.changePriority(id, 60, false, oldPriority), KE_OK, "ChangeThreadPriority should succeed");
++            t.Equals(ee.thread(id)->currentPriority, 60, "the ready thread should run at the new priority");
++
++            uint32_t ownedStack = 0u;
++            t.Equals(ee.terminateThread(id, ownedStack, false), KE_OK, "TerminateThread should make the thread dormant");
++            t.Equals(ee.thread(id)->currentPriority, 50,
++                     "a dormant thread should be back at its initial priority");
++            t.Equals(ee.thread(id)->initialPriority, 50, "the initial priority must not change");
++        });
++
+         tc.Run("thread lifecycle, nested suspend, WAIT-SUSPEND, and wakeup count are centralized", [](TestCase &t)
+         {
+             TestEnv env;
+@@ -1079,6 +1104,52 @@ void register_ps2_runtime_kernel_tests()
+             t.Equals(setupSp & 0xFu, 0u, "SetupThread should always return a 16-byte aligned stack pointer");
+         });
+ 
++        tc.Run("EE thread syscalls return the thread id or status like the real kernel", [](TestCase &t)
++        {
++            // Expected values come from ps2autotests tests/kernel/ee/thread/*.expected (real hardware).
++            TestEnv env;
++            env.runtime.registerFunction(K_SCHED_HIGH, schedulerHigh);
++
++            EeThreadCreateAbi threadParam{};
++            threadParam.func = K_SCHED_HIGH;
++            threadParam.stack = 0x00018000u;
++            threadParam.stack_size = 0x1000;
++            threadParam.initial_priority = 120;
++            std::memcpy(env.rdram.data() + K_PARAM_ADDR, &threadParam, sizeof(threadParam));
++            setRegU32(env.ctx, 4, K_PARAM_ADDR);
++            CreateThread(env.rdram.data(), &env.ctx, &env.runtime);
++            const int threadId = getRegS32(env.ctx, 2);
++            t.IsTrue(threadId >= 2, "CreateThread should return a new thread id");
++
++            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
++            setRegU32(env.ctx, 5, K_STATUS_ADDR);
++            ReferThreadStatus(env.rdram.data(), &env.ctx, &env.runtime);
++            t.Equals(getRegS32(env.ctx, 2), THS_DORMANT, "ReferThreadStatus should return the status of a new thread");
++
++            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
++            setRegU32(env.ctx, 5, 0u);
++            StartThread(env.rdram.data(), &env.ctx, &env.runtime);
++            t.Equals(getRegS32(env.ctx, 2), threadId, "StartThread should return the thread id");
++
++            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
++            WakeupThread(env.rdram.data(), &env.ctx, &env.runtime);
++            t.Equals(getRegS32(env.ctx, 2), threadId, "WakeupThread should return the thread id");
++
++            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
++            setRegU32(env.ctx, 5, 0u);
++            ReferThreadStatus(env.rdram.data(), &env.ctx, &env.runtime);
++            t.Equals(getRegS32(env.ctx, 2), THS_READY,
++                     "ReferThreadStatus with a null struct should still return the status");
++
++            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
++            TerminateThread(env.rdram.data(), &env.ctx, &env.runtime);
++            t.Equals(getRegS32(env.ctx, 2), threadId, "TerminateThread should return the thread id");
++
++            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
++            DeleteThread(env.rdram.data(), &env.ctx, &env.runtime);
++            t.Equals(getRegS32(env.ctx, 2), threadId, "DeleteThread should return the thread id");
++        });
++
+         tc.Run("SetupThread exposes stable main stack metadata through ReferThreadStatus", [](TestCase &t)
+         {
+             TestEnv env;
+@@ -1105,7 +1176,7 @@ void register_ps2_runtime_kernel_tests()
+             setRegU32(env.ctx, 5, K_STATUS_ADDR);
+             t.IsTrue(callSyscall(0x30u, env.rdram.data(), &env.ctx, &env.runtime),
+                      "ReferThreadStatus syscall should dispatch");
+-            t.Equals(getRegS32(env.ctx, 2), KE_OK, "ReferThreadStatus should accept the current-thread id alias");
++            t.Equals(getRegS32(env.ctx, 2), THS_RUN, "ReferThreadStatus should accept the current-thread id alias");
+ 
+             EeThreadStatusAbi status{};
+             std::memcpy(&status, env.rdram.data() + K_STATUS_ADDR, sizeof(status));
+@@ -1563,5 +1634,34 @@ void register_ps2_runtime_kernel_tests()
+                      kExpectedHandler,
+                      "GetEntryAddress should read and return the handler address from the table");
+         });
++
++        tc.Run("SleepThread returns the thread id like the real kernel", [](TestCase &t)
++        {
++            TestEnv env;
++            EeScheduler &ee = env.runtime.eeScheduler();
++            ee.reset(env.rdram.data(), env.ctx);
++            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
++            GuestThread *mainThread = ee.thread(EeScheduler::kMainThreadId);
++
++            // ps2autotests kernel/ee/thread/sleep: both paths return the thread id.
++            mainThread->wakeupCount = 1u;
++            ee.sleepCurrent();
++            t.Equals(getRegS32(mainThread->context, 2), EeScheduler::kMainThreadId,
++                     "SleepThread with a pending wakeup should return the thread id");
++
++            bool slept = false;
++            try
++            {
++                ee.sleepCurrent();
++            }
++            catch (const EeDispatcherTransfer &)
++            {
++                slept = true;
++            }
++            t.IsTrue(slept, "SleepThread without a pending wakeup should block");
++            ee.wakeupThread(EeScheduler::kMainThreadId, false);
++            t.Equals(getRegS32(mainThread->context, 2), EeScheduler::kMainThreadId,
++                     "SleepThread woken by WakeupThread should return the thread id");
++        });
+     });
+ }
 diff --git a/ps2xTest/src/ps2_sif_dma_tests.cpp b/ps2xTest/src/ps2_sif_dma_tests.cpp
 index aace83c..a70dc55 100644
 --- a/ps2xTest/src/ps2_sif_dma_tests.cpp
@@ -16435,10 +18201,70 @@ index 7242e65..18b885f 100644
          {
              TestEnv env;
 diff --git a/ps2xTest/src/ps2_vu1_tests.cpp b/ps2xTest/src/ps2_vu1_tests.cpp
-index 0754b69..9b4a08c 100644
+index 0754b69..f5ee310 100644
 --- a/ps2xTest/src/ps2_vu1_tests.cpp
 +++ b/ps2xTest/src/ps2_vu1_tests.cpp
-@@ -1108,6 +1108,7 @@ void register_ps2_vu1_tests()
+@@ -477,6 +477,37 @@ void register_ps2_vu1_tests()
+             t.Equals(vu1.state().vf[1][3], 440.0f, "upper ADD should write w after lower read");
+         });
+ 
++        tc.Run("lower side sees constant vf0 when upper uses vf0 as a discard destination", [](TestCase &t)
++        {
++            Vu1Fixture fx;
++            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
++
++            writeVuInstructionPair(fx.code,
++                                   0u,
++                                   makeVuSq(0xFu, 0u, 1u, 0),                 // SQ.xyzw vf0, 0(vi1)
++                                   makeVuUpper(0x2Cu, 0xFu, 3u, 2u, 0u));     // SUB.xyzw vf0, vf2, vf3
++
++            VU1Interpreter vu1;
++            vu1.state().vi[1] = 6;
++            vu1.state().vf[2][0] = 5.0f;
++            vu1.state().vf[2][1] = 6.0f;
++            vu1.state().vf[2][2] = 7.0f;
++            vu1.state().vf[2][3] = 9.0f;
++            vu1.state().vf[3][0] = 1.0f;
++            vu1.state().vf[3][1] = 1.0f;
++            vu1.state().vf[3][2] = 1.0f;
++            vu1.state().vf[3][3] = 1.0f;
++
++            vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 2u);
++
++            float stored[4] = {};
++            readVuQword(fx.data, 6u, stored);
++            t.Equals(stored[0], 0.0f, "SQ should store the constant vf0.x");
++            t.Equals(stored[1], 0.0f, "SQ should store the constant vf0.y");
++            t.Equals(stored[2], 0.0f, "SQ should store the constant vf0.z");
++            t.Equals(stored[3], 1.0f, "SQ should store the constant vf0.w");
++        });
++
+         tc.Run("upper suppresses only the colliding lower VF write", [](TestCase &t)
+         {
+             Vu1Fixture fx;
+@@ -809,9 +840,9 @@ void register_ps2_vu1_tests()
+             };
+             constexpr EfuCase cases[] = {
+                 {0x70u, 11u}, {0x71u, 18u}, {0x72u, 18u}, {0x73u, 24u},
+-                {0x74u, 54u}, {0x75u, 54u}, {0x76u, 12u}, {0x77u, 18u},
+-                {0x78u, 12u}, {0x79u, 29u}, {0x7Au, 12u}, {0x7Cu, 54u},
+-                {0x7Du, 44u}};
++                {0x74u, 54u}, {0x75u, 54u}, {0x76u, 12u}, {0x78u, 12u},
++                {0x79u, 18u}, {0x7Au, 12u}, {0x7Cu, 29u}, {0x7Du, 54u},
++                {0x7Eu, 44u}};
+ 
+             for (const EfuCase &efu : cases)
+             {
+@@ -839,6 +870,8 @@ void register_ps2_vu1_tests()
+                          "WAITP should count every EFU stall as an elapsed VU cycle");
+                 t.IsTrue(std::isfinite(vu1.state().p),
+                          "architected EFU opcode should commit a finite P result");
++                if (efu.opcode == 0x79u)
++                    t.Equals(vu1.state().p, 2.0f, "ERSQRT (0x79) of vf1x = 0.25 should give P = 2");
+             }
+         });
+ 
+@@ -1108,6 +1141,7 @@ void register_ps2_vu1_tests()
                              top,
                              itop,
                              1u);
@@ -16446,7 +18272,7 @@ index 0754b69..9b4a08c 100644
              });
  
              uploadVu1Mpg(fx.mem, 0u, makeVuIaddiu(1u, 0u, 1), kVuUpperNop);
-@@ -1429,6 +1430,7 @@ void register_ps2_vu1_tests()
+@@ -1429,6 +1463,7 @@ void register_ps2_vu1_tests()
                              top,
                              itop,
                              3u);
