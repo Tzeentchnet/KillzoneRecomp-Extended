@@ -2,6 +2,7 @@
 
 #include "kz_addrs.h"
 #include "kz_config.h"
+#include "kz_guest_call.h"
 #include "kz_input.h"
 
 #include "ps2_runtime.h"
@@ -244,7 +245,7 @@ namespace
         const uint32_t ctrl = getRegU32(ctx, 4);
         const bool local = ctx->pc == kzAddrs().ctrlUpdate && rd32(rdram, ctrl + 0x1C) == 0u;
         g_origCtrlUpdate(rdram, ctx, rt);
-        if (!local || ctx->pc != ra)
+        if (!local || !kzFinishGuestCall(rdram, ctx, rt, kzAddrs().ctrlUpdate, ra))
             return; // not player 0, or the update yielded (it finishes later in guest code)
         const uint32_t player = rd32(rdram, ctrl + 0x18);
         if (player < 0x00100000u || player >= 0x02000000u)
@@ -314,6 +315,7 @@ namespace
             g_origApplyLook(rdram, ctx, rt);
             return;
         }
+        const uint32_t ra = getRegU32(ctx, 31);
         const float dt = ctx->f[12];
         const float rate = rdf(rdram, g_ctrl + 0x24 + 0x84);
         ctx->f[14] += g_pendingPitch;
@@ -365,6 +367,7 @@ namespace
             }
         }
         g_origApplyLook(rdram, ctx, rt);
+        kzFinishGuestCall(rdram, ctx, rt, kzAddrs().applyLook, ra); // the rest of ApplyLook reads the lag flag too
         if (kbm)
             rdram[lagFlag] = savedFlag;
     }

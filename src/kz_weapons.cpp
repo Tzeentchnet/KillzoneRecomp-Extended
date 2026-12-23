@@ -12,6 +12,7 @@
 // The structure offsets are the same on the US and the European disc; the controller update address comes from kzAddrs().
 
 #include "kz_addrs.h"
+#include "kz_guest_call.h"
 #include "kz_input.h"
 #include "kz_region.h"
 
@@ -110,7 +111,7 @@ namespace
         const bool local = ctx->pc == kzAddrs().ctrlUpdate && rd32(rdram, ctrl + 0x1C) == 0u;
         const uint32_t wantedBefore = local ? rd32(rdram, ctrl + 0x58) : 0u;
         g_origCtrlUpdate(rdram, ctx, rt);
-        if (!local || ctx->pc != ra) // not player 0, or the update yielded (it finishes later in guest code)
+        if (!local || !kzFinishGuestCall(rdram, ctx, rt, kzAddrs().ctrlUpdate, ra)) // not player 0, or the update yielded (it finishes later in guest code)
             return;
         if (g_log) // KZ_WEAPON_LOG=1: every change of the current slot, whatever caused it
         {

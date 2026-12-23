@@ -1,6 +1,7 @@
 #include "kz_timefix.h"
 
 #include "kz_addrs.h"
+#include "kz_guest_call.h"
 #include "ps2_runtime.h"
 
 #include <algorithm>
@@ -69,7 +70,7 @@ namespace
         const uint32_t ra = getRegU32(ctx, 31);
         const float dt = ctx->f[12];
         g_origApplyLook(ram, ctx, rt);
-        if (ctx->pc != ra || !(dt > 0.0f && dt < 0.095f))
+        if (!kzFinishGuestCall(ram, ctx, rt, kzAddrs().applyLook, ra) || !(dt > 0.0f && dt < 0.095f))
             return; // yielded (finishes in guest code), or the step is out of the formula's range
         const uint32_t ctl = rd32(ram, player + 0x31C);
         if (ctl < 0x00100000u || ctl >= 0x02000000u || ram[(player + 0x16C) & kRamMask] == 0 || rd32(ram, ctl + 0x454) == 2u)
