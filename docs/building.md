@@ -29,18 +29,51 @@ The supported executable builds are NTSC-U `SCUS-97402`, PAL `SCES-52893` (Engli
      revision recorded in [`config/dependencies.lock.json`](../config/dependencies.lock.json). The companion branch
      builds on PCSX2 baseline `d3e6982a3e36647d642bcd805d3ca5b442d0975c` and contains the presentation,
      observation, renderer-timing, and selected upstream VU correctness changes used by the port. This checkout is
-     not the PS2Recomp submodule. The current locked revision is marked unpublished; retain the local checkout until
-     that branch is published. Do not substitute upstream PCSX2.
-   - The locked PCSX2 Windows dependency archive retained and extracted under `ext\kzgs\deps`.
-   - The locked SDL3 VC development archive retained and extracted under `ext\sdl3`.
+     not the PS2Recomp submodule. Do not substitute upstream PCSX2:
+
+     ```powershell
+     $lock = Get-Content .\config\dependencies.lock.json -Raw | ConvertFrom-Json
+     $pcsx2 = $lock.dependencies | Where-Object id -eq 'pcsx2'
+     git clone --branch feature/kzgs-upscaler-foundation $pcsx2.source_url .\ext\pcsx2
+     git -C .\ext\pcsx2 checkout --detach $pcsx2.revision
+     ```
+
+   - The locked SDL3 VC development archive and SDL3 source archive. The strict check in step 3 requires both, and it
+     requires the downloaded archives to stay in place next to the extracted directories:
+
+     ```powershell
+     New-Item -ItemType Directory -Force .\ext\sdl3 | Out-Null
+     $sdl = 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.16'
+     Invoke-WebRequest "$sdl/SDL3-devel-3.4.16-VC.zip" -OutFile .\ext\sdl3\SDL3-devel-3.4.16-VC.zip
+     Invoke-WebRequest "$sdl/SDL3-3.4.16.tar.gz" -OutFile .\ext\sdl3\SDL3-3.4.16.tar.gz
+
+     # Both archives contain a folder named SDL3-3.4.16, so extract and rename the source first.
+     & "$env:SystemRoot\System32\tar.exe" -xf .\ext\sdl3\SDL3-3.4.16.tar.gz -C .\ext\sdl3
+     Rename-Item .\ext\sdl3\SDL3-3.4.16 SDL3-3.4.16-source
+     & "$env:SystemRoot\System32\tar.exe" -xf .\ext\sdl3\SDL3-devel-3.4.16-VC.zip -C .\ext\sdl3
+     ```
+
+   - The locked PCSX2 Windows dependency archive, kept as `ext\kzgs\deps\pcsx2-windows-dependencies.7z` and extracted
+     to `ext\kzgs\deps\deps`:
+
+     ```powershell
+     $lock = Get-Content .\config\dependencies.lock.json -Raw | ConvertFrom-Json
+     $bundle = $lock.dependencies | Where-Object id -eq 'pcsx2-windows-dependencies'
+     New-Item -ItemType Directory -Force .\ext\kzgs\deps | Out-Null
+     Invoke-WebRequest $bundle.source_url -Headers @{ Accept = 'application/octet-stream' } `
+       -OutFile .\ext\kzgs\deps\pcsx2-windows-dependencies.7z
+     & "$env:SystemRoot\System32\tar.exe" -xf .\ext\kzgs\deps\pcsx2-windows-dependencies.7z -C .\ext\kzgs\deps
+     ```
+
+     PCSX2 publishes this bundle on a rolling release and deletes the previous archive when it updates. If the download
+     returns 404, the locked archive has been replaced: the lock must be moved to the new asset and the renderer
+     retested. Do not substitute a different archive locally; the strict check rejects it.
    - FidelityFX SDK `v2.4.0`, the locked AMD shader toolchain, generated Vulkan shader headers, and miniz `3.1.2`
      provisioned for the source-built FSR 3 provider:
 
      ```powershell
      .\tools\scripts\provision_fidelityfx.ps1
      ```
-
-   - For macOS experiments, the locked SDL3 source archive extracted as `ext\sdl3\SDL3-3.4.16-source`.
 
 3. Verify the dependency set:
 
