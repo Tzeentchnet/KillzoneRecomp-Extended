@@ -202,8 +202,9 @@ flushes.
     compilation (VU programs or GPU pipelines). It is an inference, not proven.
 - [ ] Matched control: same route with `KZ_TIMING_LOG=1` at the default 64 MB, to measure the difference rather than
   rely on feel.
-- [ ] Decide on the default cache size (256 MB is the accepted maximum). Check the memory cost and whether other
-  chapters fill 256 MB.
+- [x] Decide on the default cache size: 256 MB since 2026-12-23 (about 0.2 GB more committed memory in chapter 1; falls
+  back to 64 MB if the allocation fails).
+- [ ] Check whether other chapters fill 256 MB.
 - [ ] Separate the remaining first-visit stalls by cause with per-frame timing (check what `KZ_GS_TRACE_FRAMES`
   records): VU recompiles vs GPU shader/pipeline compiles.
 

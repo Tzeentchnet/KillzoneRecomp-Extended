@@ -52,6 +52,8 @@ namespace
             g_runtime->memory().submitGifPacket(GifPathId::Path1, packet, bytes);
     }
 
+    constexpr uint32_t kDefaultVu1CacheMB = 256;
+
     // KZ_VU_STATS=1: every 10 s one line about microVU1's recompiler activity (all on the VU1 thread): MSCAL/MSCNT calls,
     // how many of them emitted JIT code and how much, code cache resets, new microPrograms, MPG generation changes.
     // The first KZ_VU_STATS_DIFF (default 40) new programs also log which micro-memory word differs from the newest
@@ -861,14 +863,26 @@ bool kzVuInstall(std::string *error)
     // KZ_VU_IBITHACK=0: PCSX2's IbitHack off (the GameIndex has it on; off roughly doubles VU recompiles).
     if (const char *ib = std::getenv("KZ_VU_IBITHACK"); ib && *ib)
         vc.iBitHack = *ib != '0';
-    // KZ_VU_CACHE_MB=<4..256>: microVU1 code cache size (default 64 MB, as PCSX2). A small value makes the
-    // "cache full -> free everything and recompile" path run within seconds, for testing; killzone.log gets a
-    // "[kzvu] microVU1 program cache full" line each time.
-    if (const char *cm = std::getenv("KZ_VU_CACHE_MB"); cm && *cm)
-        vc.vu1CacheMB = static_cast<uint32_t>(std::strtoul(cm, nullptr, 10));
+    // microVU1 code cache: 256 MB. PCSX2's 64 MB filled every 60-90 s in chapter 8, and each time microVU frees every
+    // compiled VU1 program and recompiles on demand (docs/findings.md "VU1 recompiles"). The memory is committed up
+    // front but only touched as programs are compiled. KZ_VU_CACHE_MB=<4..256> overrides the size: a small value makes
+    // the "cache full" path run within seconds, for testing; killzone.log gets a "[kzvu] microVU1 program cache full"
+    // line each time.
+    vc.vu1CacheMB = kDefaultVu1CacheMB;
+    const char *cacheOverride = std::getenv("KZ_VU_CACHE_MB");
+    if (cacheOverride && *cacheOverride)
+        vc.vu1CacheMB = static_cast<uint32_t>(std::strtoul(cacheOverride, nullptr, 10));
     vc.xgkick = &onXgkick;
-    if (!kzvuInit(vc, error))
-        return false;
+    std::string cacheError;
+    if (!kzvuInit(vc, &cacheError))
+    {
+        // Too little free commit for the large cache (small page file): PCSX2's size still runs the game.
+        std::cerr << "[kz] VU1 code cache of " << vc.vu1CacheMB << " MB: " << cacheError << "; retrying with 64 MB"
+                  << std::endl;
+        vc.vu1CacheMB = 64;
+        if (!kzvuInit(vc, error))
+            return false;
+    }
     if (!vu1Builtin)
     {
         PS2HostVu1 hooks;
@@ -880,7 +894,8 @@ bool kzVuInstall(std::string *error)
         // EE thread. bindWorkerThread makes kzvu keep the two VUs' VPU_STAT/FBRST words apart.
         hooks.bindWorkerThread = &kzvuBindVu1Thread;
         ps2SetHostVu1(hooks);
-        std::cout << "[kz] VU1: " << (vc.useJit ? "microVU recompiler" : "PCSX2 interpreter") << std::endl;
+        std::cout << "[kz] VU1: " << (vc.useJit ? "microVU recompiler" : "PCSX2 interpreter") << ", code cache "
+                  << vc.vu1CacheMB << " MB" << std::endl;
     }
     if (!vu0Builtin)
     {
