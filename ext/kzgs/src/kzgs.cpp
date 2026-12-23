@@ -503,6 +503,7 @@ namespace
 			std::clamp(cfg.halfPixelOffset, 0, static_cast<int>(GSHalfPixelOffset::MaxCount) - 1));
 		o.UserHacks_NativeScaling = static_cast<GSNativeScaling>(
 			std::clamp(cfg.nativeScaling, 0, static_cast<int>(GSNativeScaling::MaxCount) - 1));
+		o.UserHacks_FillDepthHoles = true; // above 1x: closes the hairline gaps in the level that show the sky (docs/findings.md)
 		o.DisableVertexShaderExpand = !cfg.vertexShaderExpand;
 		o.PCRTCAntiBlur = cfg.pcrtcAntiBlur;
 		o.InterlaceMode = static_cast<GSInterlaceMode>(std::clamp(cfg.interlaceMode, 0, static_cast<int>(GSInterlaceMode::Count) - 1));
@@ -536,6 +537,7 @@ namespace
 				KZGS_OPT(UserHacks_NativePaletteDraw) KZGS_OPT(UserHacks_EstimateTextureRegion) KZGS_OPT(UserHacks_AlignSpriteX)
 				KZGS_OPT(UserHacks_MergePPSprite) KZGS_OPT(UserHacks_DrawBuffering) KZGS_OPT(UserHacks_CPUFBConversion) KZGS_OPT(PCRTCAntiBlur)
 				KZGS_OPT(DisableInterlaceOffset) KZGS_OPT(SkipDuplicateFrames) KZGS_OPT(UserHacks_ReadTCOnClose)
+				KZGS_OPT(UserHacks_FillDepthHoles)
 #undef KZGS_OPT
 			}
 		}

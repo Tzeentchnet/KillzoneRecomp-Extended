@@ -2951,3 +2951,28 @@ bounded to 128 bytes.
 The rewritten branch already reserves `[Testing] SkipIntro` and `KZ_SKIP_INTRO` for its automation path, which skips
 the logos and cinematic together. The precise player option therefore remains `[Game] SkipIntro`, but its one-run
 override is `KZ_SKIP_LONG_INTRO=0|1`; `KZ_MOVIE_LOG=1` exposes the movie timeline.
+
+## White dashed lines along geometry seams (2026-12-23)
+
+Report: "in fullscreen some geometry seams have a white line appear when moving". Reproduced headlessly in chapter 2
+with a scripted walk and replayed from a GS trace (`KZ_GS_TRACE`, `kz_gs_replay`).
+
+- **Cause.** The game clears colour and depth, draws the sky, clears depth, draws the level, clears depth again and
+  draws the weapon. Some level polygons meet along a line without sharing vertices (T-junctions). VU1 rounds each
+  vertex to the GS' 1/16 pixel grid on its own, so the two edges can part by a sliver, and the sky shows there. An
+  independent software coverage test of four trace frames found every thin hole in the level open to the sky.
+- **Not a regression, not one renderer.** The November and pre-sync December builds show it. D3D11, D3D12, and Vulkan
+  give the same pixels, and the software renderer shows gaps at 1x too. Upscaling makes them longer: 49 / 168 / 301
+  counted pixels at 1x / 2x / 3x over 55 sampled frames. Part of each count is highlights on the weapon.
+- **Fix.** `UserHacks_FillDepthHoles` in the PCSX2 companion, set by kzgs and active above 1x. It runs at the depth clear
+  before the weapon or, if a frame has no weapon pass, when post-processing starts to reuse the depth buffer. It checks
+  the vertical, horizontal, and both diagonal directions and fills a pixel from its two neighbours in two cases:
+  nothing in the level covered it and both neighbours are covered, or it lies far behind (depth ratio above 1.5) a
+  surface that continues for three pixels on both sides. The second case is needed because the bright backdrop behind
+  chapter 2's windows has its own depth. `KZGS_GS_OPTS=UserHacks_FillDepthHoles=0` turns the fill off.
+- **Rejected.** Filling every uncovered pixel from one neighbour also removes the lines, but it draws ghost outlines
+  around trees against the sky (up to about 22,900 changed pixels per frame in chapter 1, against about 1,800 for the
+  two-sided test, mostly inside grass).
+- **Measured.** One-pixel slivers in 26 sampled frames of a chapter 2 corridor walk, off -> on: 264 -> 2 at 2x and
+  587 -> 2 at 3x (D3D11, D3D12, and Vulkan); the 2 are highlights on the weapon. At 6x, 13 frames: 1,198 -> 2, both in
+  the edge strip that the presentation crop hides. 1x output is identical with the option on and off.
