@@ -420,6 +420,18 @@ namespace
         ImGui::PushStyleColor(ImGuiCol_Text, st.disc.ok ? ImVec4(0.45f, 0.80f, 0.45f, 1) : ImVec4(0.90f, 0.45f, 0.35f, 1));
         ImGui::TextWrapped("%s", st.disc.message.c_str());
         ImGui::PopStyleColor();
+        if (st.disc.ok && st.disc.region == KzRegion::Eu && beginRows("disc-language"))
+        {
+            row("Language", "Texts and speech. The game takes this from the console's settings and has no menu for it.");
+            enumCombo<KzLanguage>("##language", cfg.language,
+                                  {{KzLanguage::English, "English"},
+                                   {KzLanguage::French, "French"},
+                                   {KzLanguage::German, "German"},
+                                   {KzLanguage::Spanish, "Spanish"},
+                                   {KzLanguage::Italian, "Italian"},
+                                   {KzLanguage::Dutch, "Dutch"}});
+            ImGui::EndTable();
+        }
         ImGui::Spacing();
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));

@@ -49,6 +49,17 @@ enum class KzMipmapMode
     HighestDetail,
 };
 
+// Languages of the six-language European disc (SCES-52004). The values are the PS2 system configuration's language codes.
+enum class KzLanguage
+{
+    English = 1,
+    French = 2,
+    Spanish = 3,
+    German = 4,
+    Italian = 5,
+    Dutch = 6,
+};
+
 struct KzConfig
 {
     // Display
@@ -108,6 +119,7 @@ struct KzConfig
     // Game
     bool skipLongIntro = false; // skip the long boot intro after the Sony and Guerrilla logos
     bool skipLogos = false;     // shorten the Sony and Guerrilla logo screens
+    KzLanguage language = KzLanguage::English; // SCES-52004 only (kz_language.h)
 
     // Paths
     std::string isoPath; // user's supported Killzone disc image

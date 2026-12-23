@@ -54,6 +54,9 @@ namespace
         {KzAspect::Ultrawide32x9, "32:9"}};
     constexpr EnumName<KzMipmapMode> kMipmapModes[] = {
         {KzMipmapMode::PS2, "ps2"}, {KzMipmapMode::HighestDetail, "highest"}};
+    constexpr EnumName<KzLanguage> kLanguages[] = {
+        {KzLanguage::English, "english"}, {KzLanguage::French, "french"}, {KzLanguage::German, "german"},
+        {KzLanguage::Spanish, "spanish"}, {KzLanguage::Italian, "italian"}, {KzLanguage::Dutch, "dutch"}};
     enum class AimMode
     {
         Hold,
@@ -546,6 +549,7 @@ namespace
         c.masterVolume = reader.integer("Audio", "MasterVolume", c.masterVolume, 0, 100);
         c.skipLongIntro = reader.boolean("Game", "SkipIntro", c.skipLongIntro);
         c.skipLogos = reader.boolean("Game", "SkipLogos", c.skipLogos);
+        c.language = reader.enumeration("Game", "Language", c.language, kLanguages);
         c.isoPath = reader.text("Paths", "ISO", c.isoPath);
         c.unlockAllLevels = reader.boolean("Testing", "UnlockAllLevels", c.unlockAllLevels);
         c.skipIntro = reader.boolean("Testing", "SkipIntro", c.skipIntro);
@@ -680,7 +684,8 @@ namespace
         o << "\n[Audio]\nMasterVolume=" << c.masterVolume << '\n';
         writeExtras("Audio", false);
         o << "\n[Game]\nSkipIntro=" << (c.skipLongIntro ? 1 : 0)
-          << "\nSkipLogos=" << (c.skipLogos ? 1 : 0) << '\n';
+          << "\nSkipLogos=" << (c.skipLogos ? 1 : 0)
+          << "\nLanguage=" << toName(kLanguages, c.language) << '\n';
         writeExtras("Game", false);
         o << "\n[Paths]\nISO=" << c.isoPath << '\n';
         writeExtras("Paths", false);
@@ -747,7 +752,7 @@ namespace
                a.stickDeadzone == b.stickDeadzone && a.stickRange == b.stickRange &&
                a.buttonPrompts == b.buttonPrompts && a.controllerGlyphs == b.controllerGlyphs &&
                a.masterVolume == b.masterVolume && a.skipLongIntro == b.skipLongIntro &&
-               a.skipLogos == b.skipLogos &&
+               a.skipLogos == b.skipLogos && a.language == b.language &&
                a.isoPath == b.isoPath &&
                a.unlockAllLevels == b.unlockAllLevels && a.skipIntro == b.skipIntro &&
                a.startLevel == b.startLevel && a.startDifficulty == b.startDifficulty &&
@@ -823,6 +828,10 @@ KzConfig kzLoadConfig(const std::filesystem::path &path)
     };
     applyFovOverride("KZ_FOV", config.fov);
     applyFovOverride("KZ_WEAPON_FOV", config.weaponFov);
+    if (const char *value = std::getenv("KZ_LANGUAGE");
+        value && *value && !fromName(kLanguages, value, config.language))
+        std::cerr << "[kz-config] error: KZ_LANGUAGE rejected value '" << value
+                  << "': expected english, french, german, spanish, italian or dutch\n";
     return config;
 }
 
@@ -929,11 +938,29 @@ int kzConfigSelfTest()
     editedBaseline.buttonPrompts = false;
     editedBaseline.controllerGlyphs = true;
     editedBaseline.skipLogos = true;
+    editedBaseline.language = KzLanguage::German;
     editedBaseline.defaultProfile = "Automation_1";
     check(saveConfigFile(baselinePath, editedBaseline, false), "save launcher-edited baseline");
     check(sameConfig(loadConfigFile(baselinePath).config, editedBaseline),
           "launcher edit preserves unrelated settings and path");
     check(baselineBindings == kzInputBindingPairs(baselinePath), "launcher edit preserves bindings");
+
+    const std::filesystem::path languagePath = root / "language.ini";
+    for (const EnumName<KzLanguage> &language : kLanguages)
+    {
+        check(writeText(languagePath, std::string("[Config]\nVersion=3\n[Game]\nLanguage=") + language.name + "\n"),
+              "write language fixture");
+        const ConfigLoadResult loaded = loadConfigFile(languagePath);
+        check(loaded.document.diagnostics.empty() && loaded.config.language == language.value, "language parsing");
+        check(saveConfigFile(languagePath, loaded.config, false) &&
+                  sameConfig(loadConfigFile(languagePath).config, loaded.config),
+              "language round-trip");
+    }
+    check(writeText(languagePath, "[Config]\nVersion=3\n[Game]\nLanguage=klingon\n"), "write bad language fixture");
+    const ConfigLoadResult badLanguage = loadConfigFile(languagePath);
+    check(badLanguage.config.language == KzLanguage::English &&
+              hasDiagnostic(badLanguage, DiagnosticLevel::Error, "Game", "Language", "klingon"),
+          "unknown language falls back to English with a diagnostic");
 
     const std::filesystem::path balancedScalePath = root / "balanced-scale.ini";
     check(writeText(balancedScalePath,

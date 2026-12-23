@@ -16,6 +16,7 @@ extern "C" int __llvm_profile_write_file(void);
 #include "kz_input.h"
 #include "kz_iso.h"
 #include "kz_region.h"
+#include "kz_language.h"
 #include "kz_launcher.h"
 #include "kz_gs.h"
 #include "kz_timing.h"
@@ -155,6 +156,7 @@ namespace
     int runSelfTest()
     {
         int failures = kzConfigSelfTest();
+        failures += kzLanguageSelfTest();
         failures += kzWideSelfTest();
         failures += kzMoviesSelfTest();
         failures += kzGsSelfTest();
@@ -423,6 +425,7 @@ int main(int argc, char *argv[])
             paths.cdRoot = preparedElf.parent_path();
             PS2Runtime::setIoPaths(paths);
         }
+        kzLanguageInstall(runtime, kzRegion(), cfg.language);
         kzAimInstall(runtime);
         kzTimeFixInstall(runtime);
         kzPostInstall(runtime);
