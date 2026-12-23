@@ -333,21 +333,30 @@ endif()
 # Copy FFmpeg runtime DLLs next to killzone.exe (helper from ps2xRuntime).
 ps2x_stage_ffmpeg_runtime_dlls(killzone)
 kzgs_stage_resources(killzone)
+# The FFmpeg package has its own libwebp.dll and libsharpyuv.dll, and the step above copies them after the link. Put the
+# renderer's locked copies back, which config/package-allowlist.json expects. This has to stay after the FFmpeg step.
+add_custom_command(TARGET killzone POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${KZGS_RUNTIME_DLLS} "$<TARGET_FILE_DIR:killzone>"
+    VERBATIM)
 # Keyboard and mouse button prompt pictures (Kenney Input Prompts, CC0; the licence file stays next to them): src/kz_prompts.cpp
 add_custom_command(TARGET killzone POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/resources/prompts" "$<TARGET_FILE_DIR:killzone>/resources/prompts"
     COMMENT "Staging the button prompt pictures"
     VERBATIM)
-add_custom_command(TARGET killzone POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL3::SDL3> $<TARGET_FILE_DIR:killzone>)
+# One copy step for killzone and kz_gs_replay, which share an output directory (see kzgs_stage_resources).
+add_custom_target(kz_stage_sdl3
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:killzone>
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL3::SDL3> $<TARGET_FILE_DIR:killzone>
+    COMMENT "Staging the SDL3 runtime"
+    VERBATIM)
+add_dependencies(killzone kz_stage_sdl3)
 
 # Offline GS trace replay (tools/gs_replay): renders a KZ_GS_TRACE recording through kzgs.
 add_executable(kz_gs_replay tools/gs_replay/gs_replay.cpp)
 target_link_libraries(kz_gs_replay PRIVATE kz_gs_libs SDL3::SDL3)
 target_compile_features(kz_gs_replay PRIVATE cxx_std_20)
 kzgs_stage_resources(kz_gs_replay)
-add_custom_command(TARGET kz_gs_replay POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL3::SDL3> $<TARGET_FILE_DIR:kz_gs_replay>)
+add_dependencies(kz_gs_replay kz_stage_sdl3)
 add_executable(kz_gs_replay_cpu tools/gs_replay/gs_replay_cpu.cpp)
 target_link_libraries(kz_gs_replay_cpu PRIVATE ps2_runtime)
 target_compile_features(kz_gs_replay_cpu PRIVATE cxx_std_20)

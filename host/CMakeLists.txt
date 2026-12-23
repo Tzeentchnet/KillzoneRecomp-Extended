@@ -71,12 +71,16 @@ if(BUILD_TESTING)
         target_compile_features(kz_host_audio_smoke PRIVATE cxx_std_20)
 
         if(WIN32)
-            foreach(_kz_host_sdl_target IN ITEMS kz_host_window_smoke kz_host_audio_smoke)
-                add_custom_command(TARGET "${_kz_host_sdl_target}" POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        $<TARGET_FILE:SDL3::SDL3>
-                        $<TARGET_FILE_DIR:${_kz_host_sdl_target}>)
-            endforeach()
+            # One copy step for both tests: they share an output directory, and parallel copies of one file can fail.
+            add_custom_target(kz_host_stage_sdl3
+                COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:kz_host_window_smoke>
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:SDL3::SDL3>
+                    $<TARGET_FILE_DIR:kz_host_window_smoke>
+                COMMENT "Staging the SDL3 runtime for the host smoke tests"
+                VERBATIM)
+            add_dependencies(kz_host_window_smoke kz_host_stage_sdl3)
+            add_dependencies(kz_host_audio_smoke kz_host_stage_sdl3)
         endif()
 
         add_test(NAME kz_host_window_smoke COMMAND kz_host_window_smoke)
