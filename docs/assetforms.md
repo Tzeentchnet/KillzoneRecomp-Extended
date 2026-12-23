@@ -1315,6 +1315,11 @@ candidate.
 - Keep span records, stored indices, raw palette objects, selected logical
   palette, decoded RGBA/mask data, and post-layer tails as separate fields.
 - Record PSM/CPSM/CSM/CSA/TBW and mip metadata when known.
+- Keep every imported image alive in the saved file. Blender discards an image
+  with no users when it saves. Later `AnimatedTexture` frames and unresolved
+  layers have no sampling node, so give those images a fake user. A fake user
+  is itself counted in `image.users`; on a repeated import, set the flag when
+  the count is zero but never clear it from that count.
 - Decode `INDEX_4`/`ALPHA_4` low-nibble-first with section 3.4; do not apply a
   generic Morton transform.
 - Treat `ALPHA_*` as white-RGB scalar alpha masks. Preserve `GLOW_8` indices
@@ -1484,10 +1489,22 @@ skinned-object value at `+0x24` resolves to a `Skeleton` entry for 1,233 of
 1,244 objects; the remaining 11 store zero. These are verified typed
 references, not hashes guessed from filenames.
 
-Object IDs are not safe as globally unique primary keys. Some large Cores
-repeat an ID for multiple copies of the same non-model type. Resolve a token
-within its Core and require the expected target type; preserve all directory
-identity words when duplicates remain.
+Object IDs are not safe as globally unique primary keys, and they can repeat
+inside one Core. Among all paired retail Cores, only
+`allweapons.default.core` repeats mesh tokens. It stores some shared meshes
+once per weapon that uses them:
+
+| Type | Repeated tokens | Tokens |
+|---|---:|---|
+| `RegularStaticMeshResource` and `RegularSkinnedMeshResource` | 4 and 2 | `0x00541DD2` x3, `0x00541E04` x3, `0x00546EEE` x3, `0x0054C21E` x2, `0x0054C250` x2, `0x0056BBEE` x2 |
+| `Texture` | 53 | included in the totals of section 3.5 |
+| `SkeletonAnimationResource` | 82 | |
+
+Every copy has the same serialized object bytes and the same owned CoreStream
+bytes as the first one; only the stream offset differs. Resolve a token within
+its Core, require the expected target type, and treat a repeated token as one
+logical resource only after comparing both byte ranges. Reject the token when
+any copy differs. Preserve every directory entry for round trip.
 
 ### 4.4 Validated leading-static-mesh corpus
 
@@ -2536,6 +2553,74 @@ retail graph is acyclic, but use recursion-stack cycle detection and
 memoization for untrusted or future data rather than assuming unique
 ownership.
 
+#### Bone-linked static meshes
+
+`LinkedStaticMeshResource` attaches one static mesh to one Skeleton bone. All
+14 retail objects are in `allweapons.default.core`. They fill the 15 slots
+counted above because one object is referenced twice. Each has an expanded
+32-byte directory entry, a `0x80`-byte blob, and no CoreStream bytes:
+
+```text
++0x00..+0x17  opaque inherited words
++0x18  u32  "LinkedStaticMeshResource" string index
++0x1C  f32  lightmap density = 1.0
++0x20  f32  maximum visible distance = FLT_MAX
++0x24  u32  Skeleton token
++0x28  u32  Linked Object.Static Mesh token
++0x2C  f32  Linked Object.Local Matrix[16]
++0x6C  u32  Linked Object.Bone Name string index
++0x70  u32  1, meaning unknown
++0x74  u8   Linked Object.Hierarchical Visibility = 0
++0x75..+0x7F  zero
+```
+
+The `Linked Object.*` names come from the serialized property descriptors.
+The matrix is a row-vector affine transform. It is identity in all 14 objects,
+apart from translation noise near `1e-16` in two of them. The static targets
+are 12 `LodStaticMeshResource` and two `RegularStaticMeshResource` objects.
+The bone is `gun_bone` in 12 objects and `Weapon_Bone` in two, and each name
+matches exactly one bone of the referenced Skeleton.
+
+Static vertices are in the space of the linked bone, with the barrel along
+`+Y` and aligned with the `muzzle_flash` attachment. For a column-vector bone
+matrix `G`, place a vertex with
+`G_animated[bone] * transpose(local_matrix) * position`. Do not also apply the
+inverse-bind matrix: unlike skinned software vertices, these are not stored in
+model bind space. Section 4.20 explains how the bone's rest scale affects the
+unanimated size.
+
+#### Weapon model sets
+
+`WeaponModelSetResource` gives each weapon model its readable name. The 57
+objects are all in `allweapons.default.core`, one per section. The sections
+are compound rather than streamed, so the 32-byte directory rules of section
+4.3 do not apply. With `P = 43` property descriptors:
+
+```text
+S + 0x00            five u32 section words; data_offset is the first
+S + 0x14            property descriptor[P], 16 bytes each
+S + 0x14 + 16*P     u32[2] = (1, 1)
+S + 0x1C + 16*P     48-byte directory entry:
+                      +0x00 u32 blob size (0xA0 or 0x170)
+                      +0x04 u32 object token
+S + data_offset     data_offset = 0x1C + 16*P + 0x30 = 764
+S + data_offset + 0x20   object start
+```
+
+The fields needed to name a model, relative to the object start, are:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+| `+0x10` | `u32` | `General.Name` string index |
+| `+0x14` | `u32` | `General.Model` token, nullable |
+| `+0x18` | `u32` | Ragdoll token |
+| `+0x30` | `u8` | `General.First person` flag |
+
+The larger blob also holds third-person ragdoll and animation-manager data.
+Of the 57 sets, 56 name a model; the third-person `HandGrenade` is null.
+Several sets can share one model, so the 56 references name 53 distinct
+skinned roots.
+
 ### 4.17 LOD-resource wrappers
 
 `LodStaticMeshResource` has:
@@ -2875,6 +2960,21 @@ identical copies of that permutation. Local-matrix inputs are:
 | 0 | `category_pose[0][j] + 0x00` | `bone[i] + 0x00` | unit |
 | 1 | `category_pose[1][j] + 0x00` | `category_pose[1][j] + 0x10` | unit |
 | 2 | `category_pose[2][j] + 0x00` | `category_pose[2][j] + 0x10` | `category_pose[2][j] + 0x20` |
+
+Only category 2 receives a scale, so a scaled inverse-bind basis is not
+reproduced by a category 0 or 1 local matrix. This matters for weapons. All
+146 retail `gun_bone` records are category 1 and store a uniform `0.05`
+inverse-bind basis. Inverting that record gives a rest matrix with 20 times
+unit scale, although the bone's live matrix has unit scale unless a category 2
+ancestor adds one. Of the 20 `Weapon_Bone` records, also category 1, 18 are
+unit scale; the other two store about `0.667` and `13.333`.
+
+The difference is visible for a bone-linked static mesh (section 4.16):
+placing it with the rest matrix makes a third-person gun 20 times too large. An
+importer that shows an unanimated model must cancel the rest scale on the
+linked bone. That the game never draws the rest matrix directly is a **strong
+inference** from the local-matrix rules above; no capture of a linked weapon
+has confirmed it.
 
 The scatter is visible at EE `0x3AC468..0x3AC52C`. The hierarchy loop at
 `0x3AC5E4..0x3AC67C` then walks the original-order parent array and overwrites
@@ -4001,7 +4101,8 @@ palette equations are also bounded. Remaining model work includes:
   banks;
 - graph-level animation blending, complex event predicates, exceptional
   nonrepresentable Blender rest corrections, and edited animation encoding;
-- proximity-parent transform composition, blend-shape/linked-static behavior,
+- proximity-parent transform composition, blend-shape behavior, the unnamed
+  `+0x70` word and Hierarchical Visibility behavior of linked static meshes,
   conservative skinned bounds, and collision/render-mesh relationships;
 - the caller-supplied value for the final static VIF unpack, the exact static
   VU program, and the exact dynamically uploaded skinned VU1 instructions
@@ -5008,6 +5109,7 @@ ModelDecoder
   generic static-tail grammar and DMA/VIF strip decode
   exact skinned quantization and transform-group decode
   instance matrices and Multi/LOD resource graph
+  bone-linked static meshes and weapon model names
   materials and collision
 
 SkeletonDecoder
@@ -5122,6 +5224,9 @@ objects from the same compound lump.
   `CLAMP`, `ALPHA`, `TEST`, `TEXCLUT`, and mip state without assigning it
   uniquely to either colliding SDDocking material or overriding the static
   `0x54`/HIGHLIGHT predictions.
+- Import the same asset more than once, save, and reopen the file. Require
+  every decoded image to remain, including `AnimatedTexture` frames that no
+  material node samples.
 - Test non-square dimensions, TBW greater than logical width, all CLUT modes,
   alpha, mip levels, and malformed chunk tables.
 
@@ -5165,6 +5270,12 @@ objects from the same compound lump.
 - Parse all Multi/LOD arrays linearly, require positive monotonic boundaries
   after the zero baseline, and expand the shared resource graph with
   defensive cycle detection.
+- Collapse the six repeated mesh tokens in `allweapons.default.core` only after
+  comparing object and CoreStream bytes, and reject a copy that differs.
+- Resolve all 14 `LinkedStaticMeshResource` objects to one static mesh, one
+  Skeleton, and one bone. Require a linked weapon to follow its bone and to
+  measure the same size as its static mesh, both unanimated and animated.
+- Reproduce 57 `WeaponModelSetResource` objects with 56 non-null models.
 - Reproduce 416 Skeletons, 18,037 bones, 3,480 hull slots, and 503 attachment
   records; require both packed-size formulae, hierarchy/name agreement,
   category permutations, hull-slot mappings, and sentinels.
