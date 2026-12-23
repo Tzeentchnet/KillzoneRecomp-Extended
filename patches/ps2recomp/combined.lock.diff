@@ -4729,6 +4729,37 @@ index 0000000..dfc897c
 +}
 +
 +#endif // PS2_CG_DSP_H
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index 4b9242c..9adc3f4 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -388,7 +388,9 @@ public:
+     void drainCompletedDmacHandlers(uint8_t *rdram);
+ 
+     void requestStop();
++    void requestFatalStop();
+     bool isStopRequested() const;
++    bool hasFatalError() const;
+ 
+     EeScheduler &eeScheduler();
+     const EeScheduler &eeScheduler() const;
+@@ -437,6 +439,8 @@ public:
+ 
+     inline PS2Memory &memory() { return m_memory; }
+     inline const PS2Memory &memory() const { return m_memory; }
++    // Null before initialize(). Debug access to emulated IOP RAM (readMemory) for post-run dumps.
++    inline ps2x::iop::IopSubsystem *iopSubsystem() noexcept { return m_iopSubsystem.get(); }
+ 
+     inline GS &gs() { return m_gs; }
+     inline const GS &gs() const { return m_gs; }
+@@ -519,6 +523,7 @@ private:
+     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
+     std::atomic<bool> m_missingFunctionReported{false};
+     std::atomic<bool> m_stopRequested{false};
++    std::atomic<bool> m_fatalErrorRequested{false};
+     DebugUiCallback m_debugUiInitCallback = nullptr;
+     DebugUiCallback m_debugUiDrawCallback = nullptr;
+     DebugUiCallback m_debugUiShutdownCallback = nullptr;
 diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
 index 0f19c9f..80f65d7 100644
 --- a/ps2xRuntime/include/ps2_runtime_macros.h
@@ -5187,10 +5218,10 @@ index 0000000..7259e3f
 +bool ps2DmaStatsEnabled();
 diff --git a/ps2xRuntime/include/runtime/ps2_host_arena.h b/ps2xRuntime/include/runtime/ps2_host_arena.h
 new file mode 100644
-index 0000000..9c0614f
+index 0000000..de1b53f
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/ps2_host_arena.h
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,18 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -5201,6 +5232,14 @@ index 0000000..9c0614f
 +// the ELF to the top of RAM. A host can move both into a region the game never touches (e.g. the unused EE kernel area).
 +// Pass 0 for a limit to keep the default. Call before PS2Runtime::loadELF.
 +void ps2SetRuntimeArena(uint32_t heapBase, uint32_t heapLimit, uint32_t stackFloor, uint32_t stackTop);
++
++// The HLE kernel's fixed guest-RAM pools (SIF RPC packets and server descriptors, TLS blocks, boot-mode table) occupy
++// ps2RuntimeHlePoolBytes() contiguous bytes from 0x01F00000 by default, which is inside the heap of a game that owns
++// RAM up to 32 MB. Every sceSifCallRpc writes the bound server descriptor and copies the send buffer to its buf, so
++// such a game must move them (base 16-byte aligned, outside anything the game uses). Call before PS2Runtime::loadELF.
++void ps2SetRuntimeHlePools(uint32_t base);
++uint32_t ps2RuntimeHlePoolBase();
++uint32_t ps2RuntimeHlePoolBytes();
 diff --git a/ps2xRuntime/include/runtime/ps2_host_gs.h b/ps2xRuntime/include/runtime/ps2_host_gs.h
 new file mode 100644
 index 0000000..be969a7
@@ -5281,10 +5320,10 @@ index 0000000..8aa9091
 +void ps2HostCompleteDmac(uint32_t channel);
 diff --git a/ps2xRuntime/include/runtime/ps2_host_vu.h b/ps2xRuntime/include/runtime/ps2_host_vu.h
 new file mode 100644
-index 0000000..c2e001f
+index 0000000..18be1ec
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/ps2_host_vu.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,23 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -5293,14 +5332,15 @@ index 0000000..c2e001f
 +// host's (never freed by the runtime), and MSCAL/MSCNT from VIF1 run the host VU instead of the built-in interpreter.
 +// codeGeneration increments whenever VU1 code memory was written (MPG or direct stores) since the runtime started;
 +// the host uses it to invalidate recompiled programs. vpuStat is VU0 VPU_STAT; the host updates the VU1 bits.
++// MSCAL/MSCNT return false when execution did not complete and the current VIF1 stream must be aborted.
 +// Called on the EE game thread, or, with the VIF1 worker thread (PS2X_VIF1_THREAD, default on), on that worker thread:
 +// then every mscal/mscnt call and every XGKICK it produces runs on the worker, never on the EE thread.
 +struct PS2HostVu1
 +{
 +    uint8_t *codeMem = nullptr; // 16 KB
 +    uint8_t *dataMem = nullptr; // 16 KB
-+    void (*mscal)(uint32_t startPcBytes, uint32_t top, uint32_t itop, uint32_t fbrst, uint64_t codeGeneration, uint32_t *vpuStat) = nullptr;
-+    void (*mscnt)(uint32_t top, uint32_t itop, uint32_t fbrst, uint64_t codeGeneration, uint32_t *vpuStat) = nullptr;
++    bool (*mscal)(uint32_t startPcBytes, uint32_t top, uint32_t itop, uint32_t fbrst, uint64_t codeGeneration, uint32_t *vpuStat) = nullptr;
++    bool (*mscnt)(uint32_t top, uint32_t itop, uint32_t fbrst, uint64_t codeGeneration, uint32_t *vpuStat) = nullptr;
 +    // Optional: called once on the VIF1 worker thread before it runs its first job (per-thread host VU setup).
 +    void (*bindWorkerThread)() = nullptr;
 +};
@@ -5338,10 +5378,79 @@ index 0000000..955febf
 +void ps2SetHostVu0(const PS2HostVu0 &hooks);
 +const PS2HostVu0 &ps2HostVu0();
 diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
-index ea86a9c..3f3e4e5 100644
+index ea86a9c..9c784ab 100644
 --- a/ps2xRuntime/include/runtime/ps2_memory.h
 +++ b/ps2xRuntime/include/runtime/ps2_memory.h
-@@ -335,6 +335,7 @@ public:
+@@ -238,6 +238,39 @@ struct VIFRegisters
+ };
+ static_assert(sizeof(VIFRegisters) == (23u * sizeof(uint32_t)), "VIFRegisters layout changed unexpectedly");
+ 
++enum class Vif1UnpackSourceKind : uint8_t
++{
++    Unknown,
++    GuestData,
++    Row,
++    Column,
++    Protected,
++    Unchanged
++};
++
++struct Vif1UnpackTrace
++{
++    uint64_t sequence = 0u;
++    uint32_t command = 0u;
++    uint32_t streamOffset = 0u;
++    uint32_t sourceBytes = 0u;
++    uint32_t payloadSourceAddress = 0u;
++    uint32_t watchedSourceAddress = 0u;
++    uint32_t sourceTagAddress = 0u;
++    uint32_t destinationQw = 0u;
++    uint32_t writeVectors = 0u;
++    uint32_t tops = 0u;
++    uint32_t cycle = 0u;
++    uint32_t mode = 0u;
++    uint32_t mask = 0u;
++    uint32_t watchedQw = 0u;
++    uint32_t watchedWriteIndex = UINT32_MAX;
++    uint8_t sourceTagId = 0u;
++    Vif1UnpackSourceKind watchedSourceKind = Vif1UnpackSourceKind::Unknown;
++    bool payloadSourceMapped = false;
++    bool watchedSourceMapped = false;
++};
++
+ // PS2 DMA registers
+ struct DMARegisters
+ {
+@@ -282,6 +315,13 @@ public:
+     uint64_t vifWriteCount() const { return m_vifWriteCount.load(std::memory_order_relaxed); }
+     uint64_t getVU0CodeGeneration() const { return m_vu0CodeGeneration.load(std::memory_order_relaxed); }
+     uint64_t getVU1CodeGeneration() const { return m_vu1CodeGeneration.load(std::memory_order_relaxed); }
++    void setVif1UnpackTraceEnabled(bool enabled)
++    {
++        m_vif1UnpackTraceEnabled = enabled;
++        m_vif1UnpackTraceSequence = 0u;
++        m_vif1UnpackTrace.fill({});
++        m_vif1HeaderWriter.fill({});
++    }
+ 
+     // Read/write memory
+     uint8_t read8(uint32_t address);
+@@ -317,10 +357,12 @@ public:
+     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
+     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
+ 
+-    using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
++    using Vu1MscalCallback = std::function<bool(uint32_t startPC, uint32_t top, uint32_t itop)>;
+     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
+-    using Vu1MscntCallback = std::function<void(uint32_t top, uint32_t itop)>;
++    using Vu1MscntCallback = std::function<bool(uint32_t top, uint32_t itop)>;
+     void setVu1MscntCallback(Vu1MscntCallback cb) { m_vu1MscntCallback = std::move(cb); }
++    using Vif1FailureCallback = std::function<void()>;
++    void setVif1FailureCallback(Vif1FailureCallback cb) { m_vif1FailureCallback = std::move(cb); }
+ 
+     uint8_t *getVU1Code() { return m_vu1Code; }
+     const uint8_t *getVU1Code() const { return m_vu1Code; }
+@@ -335,15 +377,16 @@ public:
      void flushMaskedPath3Packets(bool drainImmediately = true);
  
      void submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately = true, bool path2DirectHl = false);
@@ -5349,7 +5458,42 @@ index ea86a9c..3f3e4e5 100644
      void processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount);
      void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
      bool tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr);
-@@ -409,6 +410,8 @@ public:
+     bool tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr);
+     void processVIF0Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
+     void processVIF0Data(const uint8_t *data, uint32_t sizeBytes);
+-    void processVIF1Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
+-    void processVIF1Data(const uint8_t *data, uint32_t sizeBytes);
+-    void processPendingTransfers();
++    bool processVIF1Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
++    bool processVIF1Data(const uint8_t *data, uint32_t sizeBytes);
++    bool processPendingTransfers();
+     std::vector<uint32_t> consumeCompletedDmacCauses();
+ 
+     int pollDmaRegisters();
+@@ -374,8 +417,14 @@ public:
+     std::atomic<uint64_t> m_gifCopyCount{0};
+     std::atomic<uint64_t> m_gsWriteCount{0};
+     std::atomic<uint64_t> m_vifWriteCount{0};
++    std::atomic<uint64_t> m_vif1UnknownCount{0};
+     std::atomic<uint64_t> m_vu0CodeGeneration{0};
+     std::atomic<uint64_t> m_vu1CodeGeneration{0};
++    static constexpr size_t kVif1UnpackTraceCapacity = 256u;
++    bool m_vif1UnpackTraceEnabled = false;
++    uint64_t m_vif1UnpackTraceSequence = 0u;
++    std::array<Vif1UnpackTrace, kVif1UnpackTraceCapacity> m_vif1UnpackTrace{};
++    std::array<Vif1UnpackTrace, 1024u> m_vif1HeaderWriter{};
+     // I/O registers
+     std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
+ 
+@@ -401,6 +450,7 @@ public:
+     GifArbiter *m_gifArbiter = nullptr;
+     Vu1MscalCallback m_vu1MscalCallback;
+     Vu1MscntCallback m_vu1MscntCallback;
++    Vif1FailureCallback m_vif1FailureCallback;
+ 
+     uint8_t *m_vu0Code = nullptr;
+     uint8_t *m_vu0Data = nullptr;
+@@ -409,6 +459,8 @@ public:
      bool m_path3Masked = false;
      uint32_t m_vif1PendingPath2ImageQwc = 0u;
      bool m_vif1PendingPath2DirectHl = false;
@@ -8743,22 +8887,104 @@ index 3b2be31..121fcc7 100644
          case 0x7F:
              GetMemorySize(rdram, ctx, runtime);
              return true;
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/Runtime.h b/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/Runtime.h
+index 6204325..3fb9669 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/Runtime.h
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/Runtime.h
+@@ -89,7 +89,7 @@ static uint32_t rpcAllocPacketAddr(uint8_t *rdram)
+         return 0;
+ 
+     uint32_t slot = g_rpc_packet_index++ % kRpcPacketPoolCount;
+-    uint32_t addr = kRpcPacketPoolBase + (slot * kRpcPacketSize);
++    uint32_t addr = g_hlePoolBase + kRpcPacketPoolOffset + (slot * kRpcPacketSize);
+     rpcZeroRdram(rdram, addr, kRpcPacketSize);
+     return addr;
+ }
+@@ -100,7 +100,7 @@ static uint32_t rpcAllocServerAddr(uint8_t *rdram)
+         return 0;
+ 
+     uint32_t slot = g_rpc_server_index++ % kRpcServerPoolCount;
+-    uint32_t addr = kRpcServerPoolBase + (slot * kRpcServerStride);
++    uint32_t addr = g_hlePoolBase + kRpcServerPoolOffset + (slot * kRpcServerStride);
+     rpcZeroRdram(rdram, addr, kRpcServerStride);
+     return addr;
+ }
+@@ -332,7 +332,7 @@ static uint32_t allocTlsAddr(uint8_t *rdram)
+ 
+     std::lock_guard<std::mutex> lock(g_tls_mutex);
+     uint32_t slot = g_tls_index++ % kTlsPoolCount;
+-    uint32_t addr = kTlsPoolBase + (slot * kTlsBlockSize);
++    uint32_t addr = g_hlePoolBase + kTlsPoolOffset + (slot * kTlsBlockSize);
+     rpcZeroRdram(rdram, addr, kTlsBlockSize);
+     return addr;
+ }
+@@ -346,7 +346,7 @@ static uint32_t allocBootModeAddr(uint8_t *rdram, size_t bytes)
+     if (g_bootmode_pool_offset + aligned > kBootModePoolBytes)
+         return 0;
+ 
+-    uint32_t addr = kBootModePoolBase + g_bootmode_pool_offset;
++    uint32_t addr = g_hlePoolBase + kBootModePoolOffset + g_bootmode_pool_offset;
+     g_bootmode_pool_offset += static_cast<uint32_t>(aligned);
+     rpcZeroRdram(rdram, addr, aligned);
+     return addr;
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h b/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h
+index d6b7549..75ecb86 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h
+@@ -242,23 +242,32 @@ inline std::filesystem::path g_host_cwd;
+ inline std::filesystem::path g_cdrom_cwd;
+ inline std::string g_ps2_cwd_device = "host0";
+ 
++// Guest RAM the HLE kernel writes on its own: SIF RPC packets, the server descriptors that cd->server points at (every
++// sceSifCallRpc writes their fields and copies the send buffer to their buf), TLS blocks and the boot-mode table.
++// They are laid out contiguously from g_hlePoolBase (kHlePoolBytes in total). The default sits just below the top of
++// RAM, which is inside the heap of a game whose allocator owns all memory up to 32 MB (Killzone: SetupHeap(end, -1)):
++// there the RPC writes corrupt live heap objects. ps2SetRuntimeHlePools() moves the pools before loadELF.
++inline uint32_t g_hlePoolBase = 0x01F00000;
++
+ static constexpr uint32_t kRpcPacketSize = 64;
+-static constexpr uint32_t kRpcPacketPoolBase = 0x01F00000;
++static constexpr uint32_t kRpcPacketPoolOffset = 0x00000000;
+ static constexpr uint32_t kRpcPacketPoolBytes = 0x00010000;
+ static constexpr uint32_t kRpcPacketPoolCount = kRpcPacketPoolBytes / kRpcPacketSize;
+-static constexpr uint32_t kRpcServerPoolBase = 0x01F10000;
++static constexpr uint32_t kRpcServerPoolOffset = 0x00010000;
+ static constexpr uint32_t kRpcServerPoolBytes = 0x00010000;
+ static constexpr uint32_t kRpcServerStride = 0x80;
+ static constexpr uint32_t kRpcServerPoolCount = kRpcServerPoolBytes / kRpcServerStride;
+ 
+-static constexpr uint32_t kTlsPoolBase = 0x01F20000;
++static constexpr uint32_t kTlsPoolOffset = 0x00020000;
+ static constexpr uint32_t kTlsPoolBytes = 0x00010000;
+ static constexpr uint32_t kTlsBlockSize = 0x100;
+ static constexpr uint32_t kTlsPoolCount = kTlsPoolBytes / kTlsBlockSize;
+ 
+-static constexpr uint32_t kBootModePoolBase = 0x01F30000;
++static constexpr uint32_t kBootModePoolOffset = 0x00030000;
+ static constexpr uint32_t kBootModePoolBytes = 0x00001000;
+ 
++static constexpr uint32_t kHlePoolBytes = kBootModePoolOffset + kBootModePoolBytes;
++
+ static constexpr uint32_t kSifRpcModeNowait = 0x01;
+ static constexpr uint32_t kSifRpcModeNoWbDc = 0x02;
+ static constexpr size_t kMaxSifModulePathBytes = 260;
 diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-index 07fcd29..3dc8e0d 100644
+index 07fcd29..2372e1a 100644
 --- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-@@ -1,6 +1,10 @@
+@@ -1,6 +1,11 @@
  #include "Common.h"
  #include "RPC.h"
  #include "../../ps2_iop_transport.h"
 +#include "../../ps2_iop_async.h"
++#include "runtime/ps2_host_arena.h"
 +#include <chrono>
 +#include <cstdio>
 +#include <cstdlib>
  
  namespace ps2_syscalls
  {
-@@ -339,8 +343,179 @@ namespace ps2_syscalls
+@@ -339,8 +344,179 @@ namespace ps2_syscalls
          setReturnS32(ctx, 0);
      }
  
@@ -8938,7 +9164,7 @@ index 07fcd29..3dc8e0d 100644
          std::lock_guard<std::recursive_mutex> rpcCallLock(g_sif_call_rpc_mutex);
  
          const uint32_t clientPtr = getRegU32(ctx, 4);
-@@ -487,6 +662,8 @@ namespace ps2_syscalls
+@@ -487,6 +663,8 @@ namespace ps2_syscalls
          {
              std::lock_guard<std::mutex> lock(g_rpc_mutex);
              auto &state = g_rpc_clients[clientPtr];
@@ -8947,7 +9173,7 @@ index 07fcd29..3dc8e0d 100644
              state.busy = true;
              state.last_rpc = rpcNum;
              sid = state.sid;
-@@ -543,7 +720,39 @@ namespace ps2_syscalls
+@@ -543,7 +721,39 @@ namespace ps2_syscalls
              request.endFunction = endFunction;
              request.endParameter = endParameter;
  
@@ -8987,6 +9213,25 @@ index 07fcd29..3dc8e0d 100644
  
              if (iopResult.signalNowaitCompletion &&
                  (mode & kSifRpcModeNowait) != 0u)
+@@ -1006,3 +1216,18 @@ namespace ps2_syscalls
+         setReturnS32(ctx, static_cast<int32_t>(queuePtr));
+     }
+ }
++
++void ps2SetRuntimeHlePools(uint32_t base)
++{
++    g_hlePoolBase = base & ~0xFu;
++}
++
++uint32_t ps2RuntimeHlePoolBase()
++{
++    return g_hlePoolBase;
++}
++
++uint32_t ps2RuntimeHlePoolBytes()
++{
++    return kHlePoolBytes;
++}
 diff --git a/ps2xRuntime/src/lib/ee_dispatch_profile.cpp b/ps2xRuntime/src/lib/ee_dispatch_profile.cpp
 new file mode 100644
 index 0000000..c3754ac
@@ -9584,7 +9829,7 @@ index 0000000..2e4ef9e
 +
 +void ps2IopDrainPosted(PS2Runtime &runtime);
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 37b6a4d..1f7a43d 100644
+index 37b6a4d..275a996 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -1,8 +1,17 @@
@@ -9911,7 +10156,7 @@ index 37b6a4d..1f7a43d 100644
      m_seenGifCopy = false;
      m_dmaStartCount.store(0, std::memory_order_relaxed);
      m_gifCopyCount.store(0, std::memory_order_relaxed);
-@@ -325,12 +576,14 @@ bool PS2Memory::initialize(size_t ramSize)
+@@ -325,12 +576,17 @@ bool PS2Memory::initialize(size_t ramSize)
      {
          std::lock_guard<std::mutex> lock(m_completedDmacMutex);
          m_completedDmacCauses.clear();
@@ -9923,10 +10168,13 @@ index 37b6a4d..1f7a43d 100644
      m_vif1PendingPath2ImageQwc = 0u;
      m_vif1PendingPath2DirectHl = false;
 +    m_vif1PendingPacket.clear();
++    m_vif1UnpackTraceSequence = 0u;
++    m_vif1UnpackTrace.fill({});
++    m_vif1HeaderWriter.fill({});
      resetEeTimers();
  
      try
-@@ -355,6 +608,7 @@ bool PS2Memory::initialize(size_t ramSize)
+@@ -355,6 +611,7 @@ bool PS2Memory::initialize(size_t ramSize)
  
          // Initialize I/O registers
          m_ioRegisters.clear();
@@ -9934,7 +10182,7 @@ index 37b6a4d..1f7a43d 100644
  
          // Initialize GS registers
          memset(&gs_regs, 0, sizeof(gs_regs));
-@@ -370,17 +624,44 @@ bool PS2Memory::initialize(size_t ramSize)
+@@ -370,17 +627,44 @@ bool PS2Memory::initialize(size_t ramSize)
          m_gsVRAM = new uint8_t[PS2_GS_VRAM_SIZE];
          std::memset(m_gsVRAM, 0, PS2_GS_VRAM_SIZE);
  
@@ -9983,7 +10231,7 @@ index 37b6a4d..1f7a43d 100644
  
          // Initialize VIF registers
          memset(&vif0_regs, 0, sizeof(vif0_regs));
-@@ -402,36 +683,87 @@ bool PS2Memory::initialize(size_t ramSize)
+@@ -402,36 +686,87 @@ bool PS2Memory::initialize(size_t ramSize)
  void PS2Memory::resetEeTimers() noexcept
  {
      m_eeTimers = {};
@@ -10010,18 +10258,13 @@ index 37b6a4d..1f7a43d 100644
 +        {
 +            continue;
 +        }
- 
--    constexpr uint32_t kGifStat = 0x10003020u;
--    constexpr uint32_t kGifFqcMask = 0x1F000000u;
--    auto gifStatIt = m_ioRegisters.find(kGifStat);
--    if (gifStatIt != m_ioRegisters.end())
--        gifStatIt->second &= ~kGifFqcMask;
++
 +        const uint32_t count = timer.count & 0xFFFFu;
 +        const uint32_t compare = timer.compare & 0xFFFFu;
 +        const uint64_t compareDistance = ticksUntilMatch(count, compare);
 +        const uint64_t overflowDistance = 0x10000ull - count;
 +        uint64_t eventTicks = std::numeric_limits<uint64_t>::max();
- 
++
 +        if ((timer.mode & kEeTimerModeCmpe) != 0u &&
 +            (timer.mode & kEeTimerModeEquf) == 0u)
 +        {
@@ -10039,7 +10282,12 @@ index 37b6a4d..1f7a43d 100644
 +        {
 +            continue;
 +        }
-+
+ 
+-    constexpr uint32_t kGifStat = 0x10003020u;
+-    constexpr uint32_t kGifFqcMask = 0x1F000000u;
+-    auto gifStatIt = m_ioRegisters.find(kGifStat);
+-    if (gifStatIt != m_ioRegisters.end())
+-        gifStatIt->second &= ~kGifFqcMask;
 +        const uint64_t clockHz = kEeTimerClockHz[timer.mode & kEeTimerModeClksMask];
 +        const uint64_t numerator = eventTicks * kEeClockHz - timer.clockRemainder;
 +        const uint64_t cycles = (numerator + clockHz - 1u) / clockHz;
@@ -10047,7 +10295,7 @@ index 37b6a4d..1f7a43d 100644
 +    }
 +    return nearest;
 +}
-+
+ 
 +// Applies eeCycles to the timers (counting, compare/overflow flags); returns the timers whose interrupt flag was set.
 +template <class Timers>
 +static uint32_t eeTimersAdvanceLoop(Timers &timers, uint64_t eeCycles) noexcept
@@ -10087,7 +10335,7 @@ index 37b6a4d..1f7a43d 100644
          if (ticks == 0u)
          {
              continue;
-@@ -480,46 +812,98 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
+@@ -480,46 +815,98 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
      return interruptMask;
  }
  
@@ -10213,7 +10461,7 @@ index 37b6a4d..1f7a43d 100644
  }
  
  bool PS2Memory::isScratchpad(uint32_t address) const
-@@ -558,11 +942,16 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
+@@ -558,11 +945,16 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
      {
          return ptr;
      }
@@ -10231,7 +10479,7 @@ index 37b6a4d..1f7a43d 100644
  }
  
  uint32_t PS2Memory::translateAddress(uint32_t virtualAddress)
-@@ -821,6 +1210,8 @@ uint64_t PS2Memory::read64(uint32_t address)
+@@ -821,6 +1213,8 @@ uint64_t PS2Memory::read64(uint32_t address)
  
      // 64-bit IO read: compose from the two adjacent 32-bit IO register slots
      // to avoid any side-effects from read32 handlers.
@@ -10240,7 +10488,7 @@ index 37b6a4d..1f7a43d 100644
      if (isIoRegister(address))
      {
          uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-@@ -840,6 +1231,13 @@ __m128i PS2Memory::read128(uint32_t address)
+@@ -840,6 +1234,13 @@ __m128i PS2Memory::read128(uint32_t address)
      const bool scratch = isScratchpad(address);
      uint32_t physAddr = translateAddress(address);
  
@@ -10254,7 +10502,7 @@ index 37b6a4d..1f7a43d 100644
      if (scratch)
      {
          inRange(physAddr, sizeof(__m128i), PS2_SCRATCHPAD_SIZE, "read128 scratchpad", address);
-@@ -1011,6 +1409,12 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+@@ -1011,6 +1412,12 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
          throw std::runtime_error("Unaligned 64-bit write at address: 0x" + std::to_string(address));
      }
  
@@ -10267,7 +10515,7 @@ index 37b6a4d..1f7a43d 100644
      if (isGsPrivReg(address))
      {
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
-@@ -1070,6 +1474,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1070,6 +1477,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
      const bool scratch = isScratchpad(address);
      uint32_t physAddr = translateAddress(address);
  
@@ -10281,7 +10529,7 @@ index 37b6a4d..1f7a43d 100644
      if (!scratch && physAddr == 0x10004000u) // VIF0_FIFO
      {
          alignas(16) uint8_t fifoData[16];
-@@ -1081,6 +1492,7 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1081,6 +1495,7 @@ void PS2Memory::write128(uint32_t address, __m128i value)
      {
          alignas(16) uint8_t fifoData[16];
          _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
@@ -10289,7 +10537,7 @@ index 37b6a4d..1f7a43d 100644
          processVIF1Data(fifoData, sizeof(fifoData));
          return;
      }
-@@ -1124,10 +1536,23 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1124,10 +1539,23 @@ void PS2Memory::write128(uint32_t address, __m128i value)
  
  bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
  {
@@ -10313,7 +10561,7 @@ index 37b6a4d..1f7a43d 100644
          EeTimer &timer = m_eeTimers[timerIndex];
          switch (timerOffset)
          {
-@@ -1155,6 +1580,19 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1155,6 +1583,19 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          default:
              return false;
          }
@@ -10333,7 +10581,7 @@ index 37b6a4d..1f7a43d 100644
          return true;
      }
  
-@@ -1221,6 +1659,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1221,6 +1662,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
      if (address >= 0x10003C00u && address < 0x10003E00u)
      {
          m_vifWriteCount.fetch_add(1, std::memory_order_relaxed);
@@ -10343,7 +10591,7 @@ index 37b6a4d..1f7a43d 100644
  
          switch (address)
          {
-@@ -1231,6 +1672,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1231,6 +1675,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                  std::memset(&vif1_regs, 0, sizeof(vif1_regs));
                  m_vif1PendingPath2ImageQwc = 0u;
                  m_vif1PendingPath2DirectHl = false;
@@ -10351,7 +10599,7 @@ index 37b6a4d..1f7a43d 100644
                  m_path3Masked = false;
                  if (wasPath3Masked)
                      flushMaskedPath3Packets();
-@@ -1302,14 +1744,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1302,14 +1747,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
              }
  
              const uint32_t channelBase = address & 0xFFFFFF00;
@@ -10373,7 +10621,7 @@ index 37b6a4d..1f7a43d 100644
  
              if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
              {
-@@ -1339,17 +1787,40 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1339,17 +1790,42 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                  }
                  else if (mode == 1)
                  {
@@ -10391,7 +10639,9 @@ index 37b6a4d..1f7a43d 100644
 +                    std::vector<uint8_t> chainBuf = ps2ChainBufferAcquire(channelBase);
 +                    const uint64_t walkStart = ps2Vif1StatsEnabled() ? ps2Vif1NowNs() : 0u;
 +
-+                    const bool verifyChain = ps2ChainVerifyEnabled();
++                    const bool trackChainSource =
++                        ps2ChainVerifyEnabled() ||
++                        (channelBase == 0x10009000u && m_vif1UnpackTraceEnabled);
 +                    std::vector<ChainVerifySeg> verifySegs;
 +                    uint32_t curTagId = 0u;
 +                    uint32_t provenanceTagAddr = 0u, provenanceNextTagAddr = 0u;
@@ -10399,7 +10649,7 @@ index 37b6a4d..1f7a43d 100644
 +                    uint8_t provenanceAspBefore = 0u, provenanceAspAfter = 0u;
 +                    auto emit = [&](const uint8_t *src, size_t n, uint32_t sourceAddress, uint8_t kind)
 +                    {
-+                        if (verifyChain)
++                        if (trackChainSource)
 +                            verifySegs.push_back({src, static_cast<uint32_t>(n), static_cast<uint32_t>(chainBuf.size()),
 +                                                  curTagId, sourceAddress, provenanceTagAddr, provenanceNextTagAddr,
 +                                                  provenanceAsr0, provenanceAsr1, provenanceAspBefore,
@@ -10418,7 +10668,7 @@ index 37b6a4d..1f7a43d 100644
                          uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
                          const bool scratch = isScratchpad(srcAddr);
                          uint32_t src = 0;
-@@ -1376,7 +1847,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1376,7 +1852,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                  chunk = maxSz2 - src;
                              if (chunk == 0)
                                  break;
@@ -10428,7 +10678,7 @@ index 37b6a4d..1f7a43d 100644
                              bytes -= chunk;
                              src += chunk;
                          }
-@@ -1395,7 +1867,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1395,7 +1872,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
  
                          // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
                          // the tag payload. VIF chains use those bytes for two VIFcodes.
@@ -10437,7 +10687,7 @@ index 37b6a4d..1f7a43d 100644
                      };
  
                      const bool isVifChannel =
-@@ -1438,13 +1910,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1438,13 +1915,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                          uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFF);
                          uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7);
                          const bool irq = ((tag >> 31) & 0x1ull) != 0ull;
@@ -10456,7 +10706,7 @@ index 37b6a4d..1f7a43d 100644
  
                          switch (id)
                          {
-@@ -1480,8 +1956,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1480,8 +1961,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                      asr1 = retAddr;
                                      asp = 2u;
                                  }
@@ -10475,7 +10725,7 @@ index 37b6a4d..1f7a43d 100644
                              break;
                          case 6:
                              dataAddr = tagAddr + 16;
-@@ -1510,9 +1995,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1510,9 +2000,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                              break;
                          }
  
@@ -10497,7 +10747,7 @@ index 37b6a4d..1f7a43d 100644
                          if (hasPayload)
                              appendData(dataAddr, tagQwc);
                          if (irq && tieEnabled)
-@@ -1521,6 +2017,26 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1521,6 +2022,26 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                              break;
                      }
  
@@ -10519,12 +10769,12 @@ index 37b6a4d..1f7a43d 100644
 +                    }
 +                    if (walkStart)
 +                        ps2Vif1StatAddWalkNs(ps2Vif1NowNs() - walkStart);
-+                    if (verifyChain && !chainBuf.empty())
++                    if (trackChainSource && !chainBuf.empty())
 +                        ps2ChainVerifyRegister(chainBuf.data(), std::move(verifySegs));
                      m_ioRegisters[channelBase + 0x30] = tagAddr;
                      m_ioRegisters[channelBase + 0x40] = asr0;
                      m_ioRegisters[channelBase + 0x50] = asr1;
-@@ -1548,6 +2064,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1548,6 +2069,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                              m_pendingVif0Transfers.push_back(std::move(pt));
                          }
                      }
@@ -10533,7 +10783,7 @@ index 37b6a4d..1f7a43d 100644
                      // else if (channelBase == 0x10009000u)
                      // {
  
-@@ -1562,7 +2080,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1562,7 +2085,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                      (channelBase == 0x1000A000u) ? (m_gifPacketCallback || m_gifArbiter != nullptr) : true;
                  if (autoProcessTransfers)
                  {
@@ -10544,7 +10794,7 @@ index 37b6a4d..1f7a43d 100644
                  }
              }
          }
-@@ -1584,6 +2104,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1584,6 +2109,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
      return false;
  }
  
@@ -10565,7 +10815,7 @@ index 37b6a4d..1f7a43d 100644
  bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
  {
      static constexpr uint32_t kSprFromChannel = 0x1000D000u;
-@@ -1591,9 +2125,188 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+@@ -1591,9 +2130,188 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
      if (channelBase != kSprFromChannel && channelBase != kSprToChannel)
          return false;
  
@@ -10755,7 +11005,7 @@ index 37b6a4d..1f7a43d 100644
  
      const uint32_t qwc = m_ioRegisters[channelBase + 0x20u] & 0xFFFFu;
      const uint32_t byteCount = qwc * 16u;
-@@ -1610,33 +2323,52 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+@@ -1610,33 +2328,52 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
          return false;
      }
  
@@ -10816,16 +11066,19 @@ index 37b6a4d..1f7a43d 100644
      m_ioRegisters[channelBase + 0x20u] = 0u;
      m_ioRegisters[channelBase + 0x80u] = (originalSadr + byteCount) & 0x3FF0u;
      completeDmacChannel(channelBase, fromScratchpad ? 8u : 9u);
-@@ -1662,6 +2394,8 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
+@@ -1660,8 +2397,10 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
+     queueCompletedDmacCause(cause);
+ }
  
- void PS2Memory::processPendingTransfers()
+-void PS2Memory::processPendingTransfers()
++bool PS2Memory::processPendingTransfers()
  {
 +    // Synchronous entry (HLE stubs, VIF0 transfers): the worker must be idle and its completions applied first.
 +    ps2Vif1Barrier(Vif1BarrierReason::SyncTransfer);
      const bool hadGif = !m_pendingGifTransfers.empty();
      uint32_t observedGifQwc = 0u;
      for (const auto &transfer : m_pendingGifTransfers)
-@@ -1741,6 +2475,8 @@ void PS2Memory::processPendingTransfers()
+@@ -1741,6 +2480,8 @@ void PS2Memory::processPendingTransfers()
              }
          }
      }
@@ -10834,7 +11087,7 @@ index 37b6a4d..1f7a43d 100644
      m_pendingGifTransfers.clear();
  
      const bool hadVif0 = !m_pendingVif0Transfers.empty();
-@@ -1799,6 +2535,8 @@ void PS2Memory::processPendingTransfers()
+@@ -1799,14 +2540,17 @@ void PS2Memory::processPendingTransfers()
              }
          }
      }
@@ -10843,8 +11096,55 @@ index 37b6a4d..1f7a43d 100644
      m_pendingVif0Transfers.clear();
  
      const bool hadVif1 = !m_pendingVif1Transfers.empty();
-@@ -1857,6 +2595,8 @@ void PS2Memory::processPendingTransfers()
++    bool vif1Succeeded = true;
+     for (auto &p : m_pendingVif1Transfers)
+     {
+         if (!p.chainData.empty())
+         {
+-            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
++            vif1Succeeded = processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+         }
+         else if (p.qwc > 0)
+         {
+@@ -1824,7 +2568,7 @@ void PS2Memory::processPendingTransfers()
+             if (p.fromScratchpad)
+             {
+                 uint32_t bytesLeft = sizeBytes;
+-                while (bytesLeft > 0)
++                while (bytesLeft > 0 && vif1Succeeded)
+                 {
+                     if (srcPhys >= PS2_SCRATCHPAD_SIZE)
+                         srcPhys = 0;
+@@ -1833,7 +2577,7 @@ void PS2Memory::processPendingTransfers()
+                         chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
+                     if (chunk == 0)
+                         break;
+-                    processVIF1Data(m_scratchpad + srcPhys, chunk);
++                    vif1Succeeded = processVIF1Data(m_scratchpad + srcPhys, chunk);
+                     bytesLeft -= chunk;
+                     srcPhys += chunk;
+                 }
+@@ -1841,7 +2585,7 @@ void PS2Memory::processPendingTransfers()
+             else
+             {
+                 uint32_t bytesLeft = sizeBytes;
+-                while (bytesLeft > 0)
++                while (bytesLeft > 0 && vif1Succeeded)
+                 {
+                     if (srcPhys >= PS2_RAM_SIZE)
+                         srcPhys = 0;
+@@ -1850,13 +2594,17 @@ void PS2Memory::processPendingTransfers()
+                         chunk = PS2_RAM_SIZE - srcPhys;
+                     if (chunk == 0)
+                         break;
+-                    processVIF1Data(srcPhys, chunk);
++                    vif1Succeeded = processVIF1Data(srcPhys, chunk);
+                     bytesLeft -= chunk;
+                     srcPhys += chunk;
+                 }
              }
++            if (!vif1Succeeded)
++                break;
          }
      }
 +    for (auto &p : m_pendingVif1Transfers)
@@ -10852,7 +11152,22 @@ index 37b6a4d..1f7a43d 100644
      m_pendingVif1Transfers.clear();
  
      if (m_gifArbiter)
-@@ -1909,13 +2649,17 @@ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
+@@ -1896,26 +2644,31 @@ void PS2Memory::processPendingTransfers()
+         m_ioRegisters[VIF0_CHANNEL + 0x00] &= ~0x100u;
+         m_ioRegisters[VIF0_CHANNEL + 0x20] = 0;
+     }
+-    if (hadVif1)
++    if (hadVif1 && vif1Succeeded)
+     {
+         raiseDStatChannel(1u); // VIF1 channel
+         queueCompletedDmacCause(1u);
+         m_ioRegisters[VIF1_CHANNEL + 0x00] &= ~0x100u;
+         m_ioRegisters[VIF1_CHANNEL + 0x20] = 0;
+     }
++    return vif1Succeeded;
+ }
+ 
+ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
  {
      std::lock_guard<std::mutex> lock(m_completedDmacMutex);
      m_completedDmacCauses.push_back(cause);
@@ -10870,7 +11185,7 @@ index 37b6a4d..1f7a43d 100644
      return causes;
  }
  
-@@ -1947,6 +2691,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+@@ -1947,6 +2700,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
  {
      if (!data || sizeBytes < 16)
          return;
@@ -10878,7 +11193,7 @@ index 37b6a4d..1f7a43d 100644
  
      if (pathId == GifPathId::Path3)
      {
-@@ -1971,6 +2716,7 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
+@@ -1971,6 +2725,7 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
  {
      if (!m_rdram || qwCount == 0)
          return;
@@ -10886,7 +11201,7 @@ index 37b6a4d..1f7a43d 100644
      const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
      uint32_t sizeBytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
      uint32_t bytesLeft = sizeBytes;
-@@ -2280,10 +3026,21 @@ int PS2Memory::pollDmaRegisters()
+@@ -2280,10 +3035,21 @@ int PS2Memory::pollDmaRegisters()
  
  uint32_t PS2Memory::readIORegister(uint32_t address)
  {
@@ -10908,7 +11223,7 @@ index 37b6a4d..1f7a43d 100644
          const EeTimer &timer = m_eeTimers[timerIndex];
          switch (timerOffset)
          {
-@@ -2341,6 +3098,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2341,6 +3107,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
  
      if (address == 0x10003020u) // GIF_STAT
      {
@@ -10916,7 +11231,7 @@ index 37b6a4d..1f7a43d 100644
          uint32_t stat = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
          const uint32_t mode = m_ioRegisters.count(0x10003010u) ? m_ioRegisters[0x10003010u] : 0u;
          const uint32_t ctrl = m_ioRegisters.count(0x10003000u) ? m_ioRegisters[0x10003000u] : 0u;
-@@ -2361,6 +3119,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2361,6 +3128,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          {
              if ((address & 0xFF) == 0x00)
              {
@@ -10976,7 +11291,7 @@ index 8590f14..b9cff9b 100644
      std::memset(data, 0, 32);
      data[0] = 0x01;
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..87a744d 100644
+index 45cb9d2..cc38480 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -1,3 +1,4 @@
@@ -11180,41 +11495,60 @@ index 45cb9d2..87a744d 100644
  }
  
  void PS2Runtime::resetIop()
-@@ -668,6 +825,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -668,6 +825,8 @@ bool PS2Runtime::syncCoreSubsystems()
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                      { m_gs.processGIFPacket(data, size); });
      m_memory.setGifArbiter(&m_gifArbiter);
 +    ps2Vif1WorkerBind(*this, m_memory); // PS2X_VIF1_THREAD: VIF1/VU1/GIF on a worker thread
++    m_memory.setVif1FailureCallback([this] { requestFatalStop(); });
      m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                   {
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-@@ -675,6 +833,12 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -675,6 +834,11 @@ bool PS2Runtime::syncCoreSubsystems()
                                       {
                                           cpuContext = &m_cpuContext;
                                       }
 +                                     if (const auto hostMscal = ps2HostVu1().mscal)
 +                                     {
-+                                         hostMscal(startPC, top, itop, cpuContext->vu0_fbrst,
-+                                                   m_memory.getVU1CodeGeneration(), &cpuContext->vu0_vpu_stat);
-+                                         return;
++                                         return hostMscal(startPC, top, itop, cpuContext->vu0_fbrst,
++                                                          m_memory.getVU1CodeGeneration(), &cpuContext->vu0_vpu_stat);
 +                                     }
                                       m_vu1.state().dBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
-@@ -693,6 +857,12 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -685,7 +849,8 @@ bool PS2Runtime::syncCoreSubsystems()
+                                      cpuContext->vu0_vpu_stat =
+                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
++                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u);
++                                     return true; });
+     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
+                                  {
+                                      R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+@@ -693,6 +858,11 @@ bool PS2Runtime::syncCoreSubsystems()
                                       {
                                           cpuContext = &m_cpuContext;
                                       }
 +                                     if (const auto hostMscnt = ps2HostVu1().mscnt)
 +                                     {
-+                                         hostMscnt(top, itop, cpuContext->vu0_fbrst,
-+                                                   m_memory.getVU1CodeGeneration(), &cpuContext->vu0_vpu_stat);
-+                                         return;
++                                         return hostMscnt(top, itop, cpuContext->vu0_fbrst,
++                                                          m_memory.getVU1CodeGeneration(), &cpuContext->vu0_vpu_stat);
 +                                     }
                                       m_vu1.state().dBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
-@@ -713,6 +883,38 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -703,7 +873,8 @@ bool PS2Runtime::syncCoreSubsystems()
+                                      cpuContext->vu0_vpu_stat =
+                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
++                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u);
++                                     return true; });
+     resetIop();
+     m_vu0.reset();
+     m_vu1.reset();
+@@ -713,6 +884,38 @@ bool PS2Runtime::syncCoreSubsystems()
      return true;
  }
  
@@ -11253,7 +11587,7 @@ index 45cb9d2..87a744d 100644
  bool PS2Runtime::initialize(const char *title)
  {
      try
-@@ -731,12 +933,21 @@ bool PS2Runtime::initialize(const char *title)
+@@ -731,12 +934,21 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -11280,7 +11614,7 @@ index 45cb9d2..87a744d 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1275,6 +1486,17 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+@@ -1275,6 +1487,17 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
  
      if (firstReport)
      {
@@ -11298,7 +11632,7 @@ index 45cb9d2..87a744d 100644
          std::ostringstream oss;
          oss << "[guest-branch:missing-target] kind=" << describeGuestBranchKind(kind)
              << " op=" << (debugName ? debugName : "<unknown>")
-@@ -1324,6 +1546,47 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+@@ -1324,6 +1547,47 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
          }
      }
  
@@ -11346,7 +11680,7 @@ index 45cb9d2..87a744d 100644
      if (firstReport && policy == MissingFunctionPolicy::BreakOnce)
      {
  #if defined(_MSC_VER)
-@@ -1342,6 +1605,25 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+@@ -1342,6 +1606,25 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
      }
  }
  
@@ -11372,7 +11706,7 @@ index 45cb9d2..87a744d 100644
  bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                       R5900Context *ctx,
                                       uint32_t targetPc,
-@@ -1352,12 +1634,15 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1352,12 +1635,15 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  {
      ctx->pc = targetPc;
      const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
@@ -11388,7 +11722,7 @@ index 45cb9d2..87a744d 100644
          return false;
      }
  
-@@ -1369,6 +1654,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1369,6 +1655,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          }
  
          ctx->pc = targetPc;
@@ -11396,7 +11730,7 @@ index 45cb9d2..87a744d 100644
          return false;
      }
  
-@@ -1396,9 +1682,17 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1396,9 +1683,17 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  
      RecompiledFunction targetFn = lookupFunction(targetPc);
      const uint32_t entryPc = ctx->pc;
@@ -11415,7 +11749,7 @@ index 45cb9d2..87a744d 100644
      {
          return false;
      }
-@@ -1408,7 +1702,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1408,7 +1703,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          ctx->pc = fallthroughPc;
      }
  
@@ -11429,7 +11763,7 @@ index 45cb9d2..87a744d 100644
  }
  
  void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
-@@ -1437,6 +1736,14 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+@@ -1437,6 +1737,14 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
          return;
      }
  
@@ -11444,7 +11778,7 @@ index 45cb9d2..87a744d 100644
      m_vu0.reset();
      copyVu0ContextToState(ctx, m_vu0.state());
      m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
-@@ -1448,8 +1755,13 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+@@ -1448,8 +1756,13 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
  
  void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
  {
@@ -11460,7 +11794,7 @@ index 45cb9d2..87a744d 100644
  }
  
  void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx)
-@@ -1638,6 +1950,17 @@ uint32_t PS2Runtime::clampGuestHeapLimit(uint32_t guestLimit) const
+@@ -1638,6 +1951,17 @@ uint32_t PS2Runtime::clampGuestHeapLimit(uint32_t guestLimit) const
  
  void PS2Runtime::resetGuestHeapLocked(uint32_t guestBase, uint32_t guestLimit)
  {
@@ -11478,7 +11812,7 @@ index 45cb9d2..87a744d 100644
      uint32_t base = alignGuestHeapValue(clampGuestHeapBase(guestBase), kGuestHeapDefaultAlignment);
      uint32_t limit = clampGuestHeapLimit(guestLimit);
      if (base == 0u)
-@@ -1990,6 +2313,11 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
+@@ -1990,6 +2314,11 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
      }
  
      std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -11490,7 +11824,7 @@ index 45cb9d2..87a744d 100644
      uint32_t top = m_asyncCallbackStackTop;
      if (top > PS2_RAM_SIZE)
      {
-@@ -2013,8 +2341,133 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
+@@ -2013,8 +2342,133 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
      return top - 0x10u;
  }
  
@@ -11624,7 +11958,7 @@ index 45cb9d2..87a744d 100644
      try
      {
          return m_memory.read8(vaddr);
-@@ -2028,6 +2481,17 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+@@ -2028,6 +2482,17 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
  
  uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
  {
@@ -11642,7 +11976,7 @@ index 45cb9d2..87a744d 100644
      try
      {
          return m_memory.read16(vaddr);
-@@ -2041,6 +2505,17 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+@@ -2041,6 +2506,17 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
  
  uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
  {
@@ -11660,7 +11994,7 @@ index 45cb9d2..87a744d 100644
      try
      {
          return m_memory.read32(vaddr);
-@@ -2054,6 +2529,17 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+@@ -2054,6 +2530,17 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
  
  uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
  {
@@ -11678,7 +12012,7 @@ index 45cb9d2..87a744d 100644
      try
      {
          return m_memory.read64(vaddr);
-@@ -2067,6 +2553,13 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+@@ -2067,6 +2554,13 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
  
  __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
  {
@@ -11692,7 +12026,7 @@ index 45cb9d2..87a744d 100644
      try
      {
          return m_memory.read128(vaddr);
-@@ -2080,6 +2573,16 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+@@ -2080,6 +2574,16 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
  
  void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
  {
@@ -11709,7 +12043,7 @@ index 45cb9d2..87a744d 100644
      ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
      try
      {
-@@ -2093,6 +2596,16 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
+@@ -2093,6 +2597,16 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
  
  void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
  {
@@ -11726,7 +12060,7 @@ index 45cb9d2..87a744d 100644
      ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
      try
      {
-@@ -2106,6 +2619,18 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+@@ -2106,6 +2620,18 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
  
  void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
  {
@@ -11745,7 +12079,7 @@ index 45cb9d2..87a744d 100644
      ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
      try
      {
-@@ -2120,6 +2645,16 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+@@ -2120,6 +2646,16 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
  
  void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
  {
@@ -11762,7 +12096,7 @@ index 45cb9d2..87a744d 100644
      ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
      try
      {
-@@ -2133,6 +2668,16 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+@@ -2133,6 +2669,16 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
  
  void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value)
  {
@@ -11779,7 +12113,7 @@ index 45cb9d2..87a744d 100644
      alignas(16) uint64_t _parts[2];
      _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
      ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
-@@ -2165,12 +2710,14 @@ void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
+@@ -2165,12 +2711,14 @@ void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
      ps2TraceGuestWrite(rdram, GIF_TADR, 4u, tadr, 0u, "WRITE32", ctx);
      m_memory.writeIORegister(GIF_TADR, tadr);
      ps2TraceGuestWrite(rdram, GIF_CHCR, 4u, chcr, 0u, "WRITE32", ctx);
@@ -11796,7 +12130,30 @@ index 45cb9d2..87a744d 100644
      {
          drainCompletedDmacHandlers(rdram);
          return;
-@@ -2211,7 +2758,10 @@ void PS2Runtime::postEeEvent(EeEvent event)
+@@ -2189,11 +2737,22 @@ void PS2Runtime::requestStop()
+     }
+ }
+ 
++void PS2Runtime::requestFatalStop()
++{
++    m_fatalErrorRequested.store(true, std::memory_order_relaxed);
++    requestStop();
++}
++
+ bool PS2Runtime::isStopRequested() const
+ {
+     return m_stopRequested.load(std::memory_order_relaxed);
+ }
+ 
++bool PS2Runtime::hasFatalError() const
++{
++    return m_fatalErrorRequested.load(std::memory_order_relaxed);
++}
++
+ EeScheduler &PS2Runtime::eeScheduler()
+ {
+     return *m_eeScheduler;
+@@ -2211,7 +2770,10 @@ void PS2Runtime::postEeEvent(EeEvent event)
  
  bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
  {
@@ -11808,7 +12165,15 @@ index 45cb9d2..87a744d 100644
  }
  
  [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
-@@ -2357,12 +2907,18 @@ void PS2Runtime::run()
+@@ -2342,6 +2904,7 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
+ void PS2Runtime::run()
+ {
+     m_stopRequested.store(false, std::memory_order_relaxed);
++    m_fatalErrorRequested.store(false, std::memory_order_relaxed);
+     ps2_stubs::resetSifState();
+     resetIop();
+     ps2_stubs::resetAudioStubState();
+@@ -2357,12 +2920,18 @@ void PS2Runtime::run()
  
      RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
  
@@ -11830,7 +12195,7 @@ index 45cb9d2..87a744d 100644
  
      std::thread gameThread([&]()
                             {
-@@ -2385,8 +2941,71 @@ void PS2Runtime::run()
+@@ -2385,10 +2954,75 @@ void PS2Runtime::run()
          }
          gameThreadFinished.store(true, std::memory_order_release); });
  
@@ -11897,13 +12262,39 @@ index 45cb9d2..87a744d 100644
 +        }
 +    }
 +
++    const bool runtimeHeartbeat = std::getenv("PS2X_RUNTIME_HEARTBEAT") != nullptr;
      uint64_t tick = 0;
 -    while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
 +    while (!headless.enabled && !isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
      {
-         PS2_IF_AGRESSIVE_LOGS({
+-        PS2_IF_AGRESSIVE_LOGS({
++        if (runtimeHeartbeat)
++        {
              tick++;
-@@ -2465,8 +3084,11 @@ void PS2Runtime::run()
+             if ((tick % 120) == 0)
+             {
+@@ -2411,6 +3045,11 @@ void PS2Runtime::run()
+                                                << " dispfb1=0x" << gs.dispfb1
+                                                << " display1=0x" << gs.display1
+                                                << std::dec
++                                               << " sequence=" << eeSnapshot.sequence
++                                               << " eeCycle=" << eeSnapshot.eeCycle
++                                               << " nextEvent=" << eeSnapshot.nextEventCycle
++                                               << " runningThread=" << eeSnapshot.runningThreadId
++                                               << " vsync=" << m_eeScheduler->currentVSyncTick()
+                                                << " activeThreads=" << eeSnapshot.threads.size()
+                                                << " dma=" << curDma
+                                                << " gif=" << curGif
+@@ -2419,7 +3058,7 @@ void PS2Runtime::run()
+                                                << std::endl);
+ 
+             }
+-        });
++        }
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+         UploadFrame(frameTex, this, presentWidth, presentHeight);
+@@ -2465,8 +3104,11 @@ void PS2Runtime::run()
          m_debugUiShutdownCallback(*this, m_debugUiUserData);
          m_debugUiInitialized = false;
      }
@@ -11918,7 +12309,7 @@ index 45cb9d2..87a744d 100644
      RUNTIME_LOG("[run] exiting loop");
  }
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-index b02c7ca..9ff2665 100644
+index b02c7ca..9871ebb 100644
 --- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 +++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 @@ -1,6 +1,13 @@
@@ -11935,7 +12326,7 @@ index b02c7ca..9ff2665 100644
  
  enum VIFCmd : uint8_t
  {
-@@ -30,6 +37,587 @@ namespace
+@@ -30,6 +37,583 @@ namespace
  {
      constexpr uint8_t kGifFmtImage = 2u;
  
@@ -12014,12 +12405,8 @@ index b02c7ca..9ff2665 100644
 +
 +    bool stopOnUnknownEnabled()
 +    {
-+        static const bool on = []
-+        {
-+            const char *v = std::getenv("PS2X_VIF1_STOP_ON_UNKNOWN");
-+            return v && *v && *v != '0';
-+        }();
-+        return on;
++        const char *v = std::getenv("PS2X_VIF1_STOP_ON_UNKNOWN");
++        return v && *v && *v != '0';
 +    }
 +
 +    // PS2X_MPG_SKIP_SAME=0: bump the VU1 code generation on every MPG, even when the bytes did not change.
@@ -12523,7 +12910,7 @@ index b02c7ca..9ff2665 100644
      uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
      {
          if (!data || sizeBytes < 16u)
-@@ -58,7 +646,7 @@ namespace
+@@ -58,7 +642,7 @@ namespace
                  payloadBytes = static_cast<uint64_t>(nloop) * nreg * 8ull;
                  payloadBytes = (payloadBytes + 15ull) & ~15ull;
              }
@@ -12532,7 +12919,7 @@ index b02c7ca..9ff2665 100644
              {
                  payloadBytes = static_cast<uint64_t>(nloop) * 16ull;
                  const uint64_t availableBytes = sizeBytes - offset;
-@@ -170,25 +758,19 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -170,25 +754,19 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
          }
          else if (opcode == VIF_MPG)
          {
@@ -12566,8 +12953,23 @@ index b02c7ca..9ff2665 100644
              continue;
          }
          else if ((opcode & 0x60u) == 0x60u)
-@@ -295,42 +877,122 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
-     processVIF1Data(m_rdram + srcPhys, sizeBytes);
+@@ -283,54 +861,177 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
+     }
+ }
+ 
+-void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
++bool PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
+ {
+     if (sizeBytes == 0u || srcPhys >= PS2_RAM_SIZE)
+-        return;
++        return true;
+ 
+     const uint64_t requestedEnd = static_cast<uint64_t>(srcPhys) + static_cast<uint64_t>(sizeBytes);
+     if (requestedEnd > static_cast<uint64_t>(PS2_RAM_SIZE))
+         sizeBytes = PS2_RAM_SIZE - srcPhys;
+ 
+-    processVIF1Data(m_rdram + srcPhys, sizeBytes);
++    return processVIF1Data(m_rdram + srcPhys, sizeBytes);
  }
  
 -void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
@@ -12631,10 +13033,10 @@ index b02c7ca..9ff2665 100644
 +    }
 +}
 +
-+void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
++bool PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 +{
 +    if (sizeBytes == 0u)
-+        return;
++        return true;
 +    // VIF1 state belongs to the worker thread while it has work (no-op when this is the worker).
 +    ps2Vif1Barrier(Vif1BarrierReason::Other);
 +
@@ -12686,6 +13088,8 @@ index b02c7ca..9ff2665 100644
 +            ps2Vif1StatMpg(same);
 +    };
 +
++    const uint8_t *const inputData = data;
++    const uint32_t pendingPrefixBytes = static_cast<uint32_t>(m_vif1PendingPacket.size());
 +    std::vector<uint8_t> bufferedData;
 +    if (!m_vif1PendingPacket.empty())
 +    {
@@ -12701,6 +13105,47 @@ index b02c7ca..9ff2665 100644
 +        else
 +            m_vif1PendingPacket.assign(data + start, data + sizeBytes);
 +    };
++    ChainSourceInfo cachedChainSource;
++    bool hasCachedChainSource = false;
++    const auto mapInputOffset = [&](uint32_t combinedOffset, ChainSourceInfo &source)
++    {
++        if (combinedOffset < pendingPrefixBytes)
++            return false;
++        const uint32_t inputOffset = combinedOffset - pendingPrefixBytes;
++        if (hasCachedChainSource &&
++            inputOffset >= cachedChainSource.segmentBufferOffset &&
++            inputOffset - cachedChainSource.segmentBufferOffset < cachedChainSource.segmentSize)
++        {
++            source = cachedChainSource;
++            source.sourceAddress =
++                source.segmentSourceAddress + (inputOffset - source.segmentBufferOffset);
++            return true;
++        }
++        if (ps2ChainLookupSource(inputData, inputOffset, source))
++        {
++            cachedChainSource = source;
++            hasCachedChainSource = true;
++            return true;
++        }
++
++        const uintptr_t inputAddress = reinterpret_cast<uintptr_t>(inputData) + inputOffset;
++        const uintptr_t rdramAddress = reinterpret_cast<uintptr_t>(m_rdram);
++        if (m_rdram && inputAddress >= rdramAddress &&
++            inputAddress - rdramAddress < PS2_RAM_SIZE)
++        {
++            source.sourceAddress = static_cast<uint32_t>(inputAddress - rdramAddress);
++            return true;
++        }
++        const uintptr_t scratchpadAddress = reinterpret_cast<uintptr_t>(m_scratchpad);
++        if (m_scratchpad && inputAddress >= scratchpadAddress &&
++            inputAddress - scratchpadAddress < PS2_SCRATCHPAD_SIZE)
++        {
++            source.sourceAddress =
++                PS2_SCRATCHPAD_BASE + static_cast<uint32_t>(inputAddress - scratchpadAddress);
++            return true;
++        }
++        return false;
++    };
 +
 +    uint32_t pos = 0;
 +    while (pos + 4u <= sizeBytes)
@@ -12709,7 +13154,7 @@ index b02c7ca..9ff2665 100644
          uint32_t cmd;
          memcpy(&cmd, data + pos, 4);
          pos += 4;
-@@ -343,7 +1005,30 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -343,7 +1044,30 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
          // Track most-recent command for VIFn_CODE emulation.
          vif1_regs.code = cmd;
          vif1_regs.num = num;
@@ -12734,14 +13179,14 @@ index b02c7ca..9ff2665 100644
 +        if (payloadBytes > sizeBytes - pos)
 +        {
 +            retainPending(commandStart);
-+            return;
++            return true;
 +        }
 +
 +        if (irq && !hasPayload)
              vif1_regs.stat |= (1u << 11); // INT
  
          if (opcode == VIF_NOP)
-@@ -379,6 +1064,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -379,6 +1103,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
          else if (opcode == VIF_STMOD)
          {
              vif1_regs.mode = imm & 3u;
@@ -12749,25 +13194,50 @@ index b02c7ca..9ff2665 100644
              continue;
          }
          else if (opcode == VIF_MSKPATH3)
-@@ -416,7 +1102,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -416,8 +1141,22 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                  vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
              vif1_regs.stat ^= (1u << 7); // toggle DBF
  
 -            if (m_vu1MscalCallback)
+-                m_vu1MscalCallback(startPC, runTop, runItop);
 +            count(st.vif1Mscal);
 +            // Threaded mode: the host VU1 only ever runs on the worker thread (see ps2_vif1_worker.h).
-+            if (!ps2Vif1Mscal(startPC, runTop, runItop) && m_vu1MscalCallback)
-                 m_vu1MscalCallback(startPC, runTop, runItop);
++            const Vif1VuCallResult workerResult = ps2Vif1Mscal(startPC, runTop, runItop);
++            const bool completed =
++                workerResult == Vif1VuCallResult::Completed ||
++                (workerResult == Vif1VuCallResult::NotHandled &&
++                 (!m_vu1MscalCallback || m_vu1MscalCallback(startPC, runTop, runItop)));
++            if (!completed)
++            {
++                std::fprintf(stderr,
++                             "[vif1] fatal: MSCAL start=0x%03x did not complete; aborting the current VIF1 stream\n",
++                             startPC);
++                if (m_vif1FailureCallback)
++                    m_vif1FailureCallback();
++                return false;
++            }
              continue;
          }
-@@ -434,86 +1122,62 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+         else if (opcode == VIF_MSCNT)
+@@ -434,86 +1173,72 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                  vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
              vif1_regs.stat ^= (1u << 7); // toggle DBF
  
 -            if (m_vu1MscntCallback)
+-                m_vu1MscntCallback(runTop, runItop);
 +            count(st.vif1Mscnt);
-+            if (!ps2Vif1Mscnt(runTop, runItop) && m_vu1MscntCallback)
-                 m_vu1MscntCallback(runTop, runItop);
++            const Vif1VuCallResult workerResult = ps2Vif1Mscnt(runTop, runItop);
++            const bool completed =
++                workerResult == Vif1VuCallResult::Completed ||
++                (workerResult == Vif1VuCallResult::NotHandled &&
++                 (!m_vu1MscntCallback || m_vu1MscntCallback(runTop, runItop)));
++            if (!completed)
++            {
++                std::fprintf(stderr, "[vif1] fatal: MSCNT did not complete; aborting the current VIF1 stream\n");
++                if (m_vif1FailureCallback)
++                    m_vif1FailureCallback();
++                return false;
++            }
              continue;
          }
          else if (opcode == VIF_STMASK)
@@ -12869,10 +13339,135 @@ index b02c7ca..9ff2665 100644
              continue;
          }
          else if ((opcode & 0x60) == 0x60)
-@@ -571,6 +1235,34 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -571,6 +1296,155 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                  vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
  
              const bool zeroExtend = (imm & 0x4000u) != 0u;
++            const bool legacyUnpack = legacyVif1Unpack();
++            uint32_t unpackSourceBytes = totalBytes;
++            uint32_t sourceVectorStride = bytesPerVector;
++            uint32_t unpackCl = cl;
++            uint32_t unpackWl = wl;
++            if (!legacyUnpack)
++            {
++                const uint32_t pcl = (vif1_regs.cycle & 0xFFu) ? (vif1_regs.cycle & 0xFFu) : 256u;
++                const uint32_t pwl =
++                    ((vif1_regs.cycle >> 8) & 0xFFu) ? ((vif1_regs.cycle >> 8) & 0xFFu) : 256u;
++                const uint32_t srcVectors =
++                    (pcl < pwl)
++                        ? pcl * (writeVectorCount / pwl) + std::min(writeVectorCount % pwl, pcl)
++                        : writeVectorCount;
++                unpackCl = pcl;
++                unpackWl = pwl;
++                sourceVectorStride = kVifGsize[opcode & 0xFu];
++                unpackSourceBytes = (srcVectors * sourceVectorStride + 3u) & ~3u;
++            }
++
++            if (m_vif1UnpackTraceEnabled)
++            {
++                const uint64_t traceSequence = ++m_vif1UnpackTraceSequence;
++                Vif1UnpackTrace *trace =
++                    &m_vif1UnpackTrace[(traceSequence - 1u) % m_vif1UnpackTrace.size()];
++                *trace = {};
++                trace->sequence = traceSequence;
++                trace->command = cmd;
++                trace->streamOffset = commandStart;
++                trace->sourceBytes = unpackSourceBytes;
++                trace->destinationQw = vuAddr;
++                trace->writeVectors = writeVectorCount;
++                trace->tops = vif1_regs.tops & 0x3FFu;
++                trace->cycle = vif1_regs.cycle;
++                trace->mode = vif1_regs.mode;
++                trace->mask = vif1_regs.mask;
++                trace->watchedQw = (trace->tops + 473u) & 0x3FFu;
++
++                ChainSourceInfo payloadSource;
++                if (mapInputOffset(pos, payloadSource))
++                {
++                    trace->payloadSourceMapped = true;
++                    trace->payloadSourceAddress = payloadSource.sourceAddress;
++                    trace->sourceTagAddress = payloadSource.tagAddress;
++                    trace->sourceTagId = payloadSource.tagId;
++                }
++
++                const Vif1UnpackTrace traceBase = *trace;
++                const auto makeWriter = [&](uint32_t writeIndex, uint32_t cyclePos,
++                                            uint32_t destination)
++                {
++                    Vif1UnpackTrace writer = traceBase;
++                    writer.watchedQw = destination;
++                    writer.watchedWriteIndex = writeIndex;
++                    const bool sourceAvailable =
++                        unpackCl >= unpackWl || cyclePos < unpackCl;
++                    uint32_t maskSpec = 0u;
++                    if (maskEnable)
++                    {
++                        const uint32_t maskCycle = std::min<uint32_t>(cyclePos, 3u);
++                        maskSpec =
++                            (vif1_regs.mask >> (((maskCycle * 4u) + 2u) * 2u)) & 0x3u;
++                    }
++                    if (!sourceAvailable && maskSpec == 0u)
++                        maskSpec = 1u;
++
++                    if (maskSpec == 1u)
++                    {
++                        writer.watchedSourceKind = Vif1UnpackSourceKind::Row;
++                    }
++                    else if (maskSpec == 2u)
++                    {
++                        writer.watchedSourceKind = Vif1UnpackSourceKind::Column;
++                    }
++                    else if (maskSpec == 3u)
++                    {
++                        writer.watchedSourceKind = Vif1UnpackSourceKind::Protected;
++                    }
++                    else if (components == 2)
++                    {
++                        writer.watchedSourceKind = Vif1UnpackSourceKind::Unchanged;
++                    }
++                    else
++                    {
++                        writer.watchedSourceKind = Vif1UnpackSourceKind::GuestData;
++                        const uint32_t sourceIndex =
++                            unpackCl >= unpackWl
++                                ? writeIndex
++                                : (writeIndex / unpackWl) * unpackCl + cyclePos;
++                        uint32_t componentOffset = 0u;
++                        if (components >= 3 && !(vl == 3u && vn == 3u))
++                            componentOffset =
++                                2u * static_cast<uint32_t>(bitsPerComponent) / 8u;
++                        const uint32_t watchedInputOffset =
++                            pos + sourceIndex * sourceVectorStride + componentOffset;
++                        ChainSourceInfo watchedSource;
++                        if (watchedInputOffset < pos + unpackSourceBytes &&
++                            mapInputOffset(watchedInputOffset, watchedSource))
++                        {
++                            writer.watchedSourceMapped = true;
++                            writer.watchedSourceAddress = watchedSource.sourceAddress;
++                            writer.sourceTagAddress = watchedSource.tagAddress;
++                            writer.sourceTagId = watchedSource.tagId;
++                        }
++                    }
++                    return writer;
++                };
++
++                for (uint32_t writeIndex = 0u; writeIndex < writeVectorCount; ++writeIndex)
++                {
++                    const uint32_t cyclePos = writeIndex % unpackWl;
++                    const uint32_t destination =
++                        unpackCl >= unpackWl
++                            ? (vuAddr + (writeIndex / unpackWl) * unpackCl + cyclePos) & 0x3FFu
++                            : (vuAddr + writeIndex) & 0x3FFu;
++                    Vif1UnpackTrace writer = makeWriter(writeIndex, cyclePos, destination);
++                    if (destination == traceBase.watchedQw)
++                        *trace = writer;
++                    if (writer.watchedSourceKind != Vif1UnpackSourceKind::Protected &&
++                        writer.watchedSourceKind != Vif1UnpackSourceKind::Unchanged)
++                    {
++                        m_vif1HeaderWriter[destination] = writer;
++                    }
++                }
++            }
 +            count(st.vif1Unpack[(vn << 2) | vl]);
 +            if (maskEnable)
 +                count(st.vif1UnpackMasked);
@@ -12881,22 +13476,18 @@ index b02c7ca..9ff2665 100644
 +            else
 +                count(st.vif1UnpackQw, writeVectorCount);
 +
-+            if (!legacyVif1Unpack())
++            if (!legacyUnpack)
 +            {
-+                // PCSX2 source size: fill mode reads CL vectors per WL block (WL = 0 means 256).
-+                const uint32_t pcl = (vif1_regs.cycle & 0xFFu) ? (vif1_regs.cycle & 0xFFu) : 256u;
-+                const uint32_t pwl = ((vif1_regs.cycle >> 8) & 0xFFu) ? ((vif1_regs.cycle >> 8) & 0xFFu) : 256u;
-+                const uint32_t srcVectors = (pcl < pwl) ? pcl * (writeVectorCount / pwl) + std::min(writeVectorCount % pwl, pcl)
-+                                                        : writeVectorCount;
-+                const uint32_t srcBytes = (srcVectors * kVifGsize[opcode & 0xFu] + 3u) & ~3u;
-+                if (m_vu1Data && pos + srcBytes <= sizeBytes)
++                if (m_vu1Data && pos + unpackSourceBytes <= sizeBytes)
 +                {
 +                    if (unpackCheckEvery() == 0u)
-+                        vif1UnpackPcsx2(m_vu1Data, PS2_VU1_DATA_SIZE, vif1_regs, cmd, data + pos, srcBytes);
++                        vif1UnpackPcsx2(m_vu1Data, PS2_VU1_DATA_SIZE, vif1_regs, cmd, data + pos,
++                                       unpackSourceBytes);
 +                    else
-+                        checkedUnpack(m_vu1Data, PS2_VU1_DATA_SIZE, vif1_regs, cmd, data + pos, srcBytes);
++                        checkedUnpack(m_vu1Data, PS2_VU1_DATA_SIZE, vif1_regs, cmd, data + pos,
++                                      unpackSourceBytes);
 +                }
-+                pos += srcBytes;
++                pos += unpackSourceBytes;
 +                if (irq)
 +                    vif1_regs.stat |= (1u << 11);
 +                continue;
@@ -12904,7 +13495,7 @@ index b02c7ca..9ff2665 100644
  
              if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
              {
-@@ -771,13 +1463,20 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -771,13 +1645,39 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              }
              pos += totalBytes;
  
@@ -12917,22 +13508,41 @@ index b02c7ca..9ff2665 100644
          else
          {
 +            count(st.vif1Unknown);
-+            ps2ChainVerifyReportUnknown(data, pos - 4u, cmd);
-+            if (stopOnUnknownEnabled())
-+                return;
++            const uint64_t unknownCount = m_vif1UnknownCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
++            const uint32_t unknownOffset = pos - 4u;
++            if (unknownOffset >= pendingPrefixBytes)
++                ps2ChainVerifyReportUnknown(inputData, unknownOffset - pendingPrefixBytes, cmd);
++            else
++                ps2ChainVerifyReportUnknown(data, unknownOffset, cmd);
++            const bool stop = stopOnUnknownEnabled();
++            if (stop || unknownCount == 1u)
++            {
++                std::fprintf(stderr,
++                             "[vif1] %s: unknown command 0x%08x at stream offset 0x%x (count=%llu)%s\n",
++                             stop ? "fatal" : "warning", cmd, unknownOffset,
++                             static_cast<unsigned long long>(unknownCount),
++                             stop ? "; aborting the current VIF1 stream" : "");
++            }
++            if (stop)
++            {
++                if (m_vif1FailureCallback)
++                    m_vif1FailureCallback();
++                return false;
++            }
              continue;
          }
      }
 +
 +    if (pos < sizeBytes)
 +        retainPending(pos);
++    return true;
  }
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_worker.cpp b/ps2xRuntime/src/lib/ps2_vif1_worker.cpp
 new file mode 100644
-index 0000000..6f6e6ae
+index 0000000..5fe50ba
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_vif1_worker.cpp
-@@ -0,0 +1,873 @@
+@@ -0,0 +1,942 @@
 +#include "ps2_vif1_worker.h"
 +#include "runtime/ps2_timeline.h"
 +#include <cstring>
@@ -12955,6 +13565,7 @@ index 0000000..6f6e6ae
 +#include <exception>
 +#include <functional>
 +#include <immintrin.h>
++#include <memory>
 +#include <mutex>
 +#include <thread>
 +#include <vector>
@@ -12975,7 +13586,7 @@ index 0000000..6f6e6ae
 +        bool hadVif1 = false;
 +        uint8_t kind = 1;     // timeline: 1 DMA job, 2 call (MSCAL/MSCNT from the EE), 3 GS half of a vblank
 +        uint32_t bytes = 0;   // timeline
-+        std::function<void()> call; // if set: run this on the worker instead (MSCAL from the EE thread)
++        std::function<bool()> call; // if set: run this on the worker instead (MSCAL from the EE thread)
 +    };
 +
 +    struct Completion
@@ -13083,20 +13694,23 @@ index 0000000..6f6e6ae
 +        std::fprintf(stderr, "\n");
 +    }
 +
-+    void runJob(Job &job)
++    bool runJob(Job &job, Completion &completed)
 +    {
 +        PS2Memory &m = *g.memory;
 +        if (job.call)
-+        {
-+            job.call();
-+            return;
-+        }
++            return job.call();
 +        for (const auto &buf : job.gif)
 +            m.submitGifPacket(GifPathId::Path3, buf.data(), static_cast<uint32_t>(buf.size()), false);
 +        for (const auto &buf : job.vif1)
-+            m.processVIF1Data(buf.data(), static_cast<uint32_t>(buf.size()));
++        {
++            if (!m.processVIF1Data(buf.data(), static_cast<uint32_t>(buf.size())))
++                return false;
++        }
 +        if (m.m_gifArbiter)
 +            m.m_gifArbiter->drain();
++        completed.hadGif = job.hadGif;
++        completed.hadVif1 = job.hadVif1;
++        return true;
 +    }
 +
 +    void workerMain()
@@ -13133,9 +13747,12 @@ index 0000000..6f6e6ae
 +            }
 +            const uint64_t t0 = g.stats.enabled ? nowNs() : 0u;
 +            ps2tl::rec(ps2tl::JOB_B, job.kind, job.bytes);
++            Completion completed{false, false};
++            bool succeeded = false;
 +            try
 +            {
-+                runJob(job);
++                if (!g.runtime || !g.runtime->hasFatalError())
++                    succeeded = runJob(job, completed);
 +            }
 +            catch (const std::exception &e)
 +            {
@@ -13145,6 +13762,8 @@ index 0000000..6f6e6ae
 +            {
 +                std::fprintf(stderr, "[vif1-thread] job failed (unknown exception)\n");
 +            }
++            if (!succeeded && g.runtime)
++                g.runtime->requestFatalStop();
 +            if (g.stats.enabled)
 +            {
 +                const uint64_t t1 = nowNs();
@@ -13162,12 +13781,12 @@ index 0000000..6f6e6ae
 +                ps2ChainBufferRecycle(std::move(buf));
 +            job.gif.clear();
 +            job.vif1.clear();
-+            const bool completes = job.hadGif || job.hadVif1;
++            const bool completes = completed.hadGif || completed.hadVif1;
 +            if (completes)
 +            {
 +                {
 +                    std::lock_guard<std::mutex> lock(g.doneMutex);
-+                    g.done.push_back(Completion{job.hadGif, job.hadVif1});
++                    g.done.push_back(completed);
 +                }
 +                g.doneCount.fetch_add(1, std::memory_order_release);
 +            }
@@ -13178,7 +13797,7 @@ index 0000000..6f6e6ae
 +            g.idleCv.notify_all();
 +            if (completes && g.runtime)
 +            {
-+                ps2tl::rec(ps2tl::DONE_POST, job.hadVif1 ? 1u : 0u, job.hadGif ? 1u : 0u);
++                ps2tl::rec(ps2tl::DONE_POST, completed.hadVif1 ? 1u : 0u, completed.hadGif ? 1u : 0u);
 +                g.runtime->postEeEvent(EeEvent{EeEventType::Dmac, kVif1WorkerEventId, 0u});
 +            }
 +        }
@@ -13277,6 +13896,15 @@ index 0000000..6f6e6ae
 +            if (chunk == 0)
 +                break;
 +            out.emplace_back(base + srcPhys, base + srcPhys + chunk);
++            if (ps2ChainVerifyEnabled() || (!gifMode && m.m_vif1UnpackTraceEnabled))
++            {
++                std::vector<ChainVerifySeg> segs;
++                const uint32_t sourceAddress =
++                    p.fromScratchpad ? PS2_SCRATCHPAD_BASE + srcPhys : srcPhys;
++                segs.push_back({base + srcPhys, chunk, 0u, 0u, sourceAddress,
++                                0u, 0u, 0u, 0u, 0u, 0u, 0u});
++                ps2ChainVerifyRegister(out.back().data(), std::move(segs));
++            }
 +            bytesOut += chunk;
 +            if (gifMode)
 +            {
@@ -13481,21 +14109,23 @@ index 0000000..6f6e6ae
 +
 +namespace
 +{
-+    bool runOnWorker(std::function<void()> fn)
++    Vif1VuCallResult runOnWorker(std::function<bool()> fn)
 +    {
 +        if (!g.active.load(std::memory_order_relaxed))
-+            return false;
++            return Vif1VuCallResult::NotHandled;
 +        if (t_onWorker)
-+        {
-+            fn();
-+            return true;
-+        }
++            return fn() ? Vif1VuCallResult::Completed : Vif1VuCallResult::Failed;
++        auto succeeded = std::make_shared<bool>(false);
 +        Job job;
 +        job.kind = 2;
-+        job.call = std::move(fn);
++        job.call = [fn = std::move(fn), succeeded]
++        {
++            *succeeded = fn();
++            return *succeeded;
++        };
 +        enqueue(std::move(job));
 +        ps2Vif1Barrier(Vif1BarrierReason::Other);
-+        return true;
++        return *succeeded ? Vif1VuCallResult::Completed : Vif1VuCallResult::Failed;
 +    }
 +}
 +
@@ -13589,6 +14219,7 @@ index 0000000..6f6e6ae
 +        {
 +            std::vector<ChainVerifySeg> segs;
 +            std::chrono::steady_clock::time_point t0;
++            bool verify = false;
 +            bool unknownReported = false;
 +        };
 +        std::unordered_map<const uint8_t *, Entry> pending;
@@ -13616,6 +14247,7 @@ index 0000000..6f6e6ae
 +    auto &e = g_verify.pending[bufData];
 +    e.segs = std::move(segs);
 +    e.t0 = std::chrono::steady_clock::now();
++    e.verify = ps2ChainVerifyEnabled();
 +}
 +
 +void ps2ChainVerifyCheck(const uint8_t *bufData)
@@ -13629,6 +14261,8 @@ index 0000000..6f6e6ae
 +        e = std::move(it->second);
 +        g_verify.pending.erase(it);
 +    }
++    if (!e.verify)
++        return;
 +    const auto now = std::chrono::steady_clock::now();
 +    const double latMs = std::chrono::duration<double, std::milli>(now - e.t0).count();
 +    uint64_t sc[8] = {}, sb[8] = {}, bc[8] = {}, bb[8] = {};
@@ -13677,10 +14311,39 @@ index 0000000..6f6e6ae
 +    }
 +}
 +
++bool ps2ChainLookupSource(const uint8_t *bufData, uint32_t offset, ChainSourceInfo &out)
++{
++    std::lock_guard<std::mutex> lock(g_verify.mutex);
++    const auto entry = g_verify.pending.find(bufData);
++    if (entry == g_verify.pending.end())
++        return false;
++    const std::vector<ChainVerifySeg> &segs = entry->second.segs;
++    auto seg = std::upper_bound(
++        segs.begin(), segs.end(), offset,
++        [](uint32_t value, const ChainVerifySeg &candidate) { return value < candidate.dst; });
++    if (seg == segs.begin())
++        return false;
++    --seg;
++    if (offset - seg->dst >= seg->n)
++        return false;
++
++    out.sourceAddress = seg->sourceAddress + (offset - seg->dst);
++    out.segmentSourceAddress = seg->sourceAddress;
++    out.segmentBufferOffset = seg->dst;
++    out.segmentSize = seg->n;
++    out.tagAddress = seg->tagAddress;
++    out.nextTagAddress = seg->nextTagAddress;
++    out.asr0 = seg->asr0;
++    out.asr1 = seg->asr1;
++    out.tagId = static_cast<uint8_t>(seg->id);
++    out.aspBefore = seg->aspBefore;
++    out.aspAfter = seg->aspAfter;
++    out.kind = seg->kind;
++    return true;
++}
++
 +void ps2ChainVerifyReportUnknown(const uint8_t *bufData, uint32_t offset, uint32_t command)
 +{
-+    if (!ps2ChainVerifyEnabled())
-+        return;
 +    std::lock_guard<std::mutex> lock(g_verify.mutex);
 +    auto entry = g_verify.pending.find(bufData);
 +    if (entry == g_verify.pending.end() || entry->second.unknownReported)
@@ -13719,7 +14382,7 @@ index 0000000..6f6e6ae
 +
 +void ps2ChainBufferRecycle(std::vector<uint8_t> &&buf)
 +{
-+    if (ps2ChainVerifyEnabled() && !buf.empty())
++    if (!buf.empty())
 +        ps2ChainVerifyCheck(buf.data());
 +    const size_t cap = buf.capacity();
 +    if (!chainPoolEnabled() || cap < 4096 || cap > (256u << 20))
@@ -13735,30 +14398,35 @@ index 0000000..6f6e6ae
 +    g.stats.gifNs.fetch_add(ns, std::memory_order_relaxed);
 +}
 +
-+bool ps2Vif1Mscal(uint32_t startPc, uint32_t top, uint32_t itop)
++Vif1VuCallResult ps2Vif1Mscal(uint32_t startPc, uint32_t top, uint32_t itop)
 +{
 +    return runOnWorker(
-+        [=]
++        [=]() -> bool
 +        {
 +            const PS2HostVu1 &hv = ps2HostVu1();
 +            const uint64_t t0 = g.stats.enabled ? nowNs() : 0u;
-+            hv.mscal(startPc, top, itop, g.fbrst.load(std::memory_order_relaxed), g.memory->getVU1CodeGeneration(),
-+                     &g.vpuStat);
++            const bool completed =
++                hv.mscal(startPc, top, itop, g.fbrst.load(std::memory_order_relaxed),
++                         g.memory->getVU1CodeGeneration(), &g.vpuStat);
 +            if (g.stats.enabled)
 +                g.stats.vuNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
++            return completed;
 +        });
 +}
 +
-+bool ps2Vif1Mscnt(uint32_t top, uint32_t itop)
++Vif1VuCallResult ps2Vif1Mscnt(uint32_t top, uint32_t itop)
 +{
 +    return runOnWorker(
-+        [=]
++        [=]() -> bool
 +        {
 +            const PS2HostVu1 &hv = ps2HostVu1();
 +            const uint64_t t0 = g.stats.enabled ? nowNs() : 0u;
-+            hv.mscnt(top, itop, g.fbrst.load(std::memory_order_relaxed), g.memory->getVU1CodeGeneration(), &g.vpuStat);
++            const bool completed =
++                hv.mscnt(top, itop, g.fbrst.load(std::memory_order_relaxed),
++                         g.memory->getVU1CodeGeneration(), &g.vpuStat);
 +            if (g.stats.enabled)
 +                g.stats.vuNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
++            return completed;
 +        });
 +}
 +
@@ -13771,7 +14439,11 @@ index 0000000..6f6e6ae
 +    }
 +    Job job;
 +    job.kind = 3;
-+    job.call = [fn, arg] { fn(arg); };
++    job.call = [fn, arg]
++    {
++        fn(arg);
++        return true;
++    };
 +    enqueue(std::move(job)); // no completion: the EE does not wait
 +}
 +
@@ -13786,8 +14458,13 @@ index 0000000..6f6e6ae
 +
 +void ps2Vif1WorkerShutdown()
 +{
++    g.active.store(false, std::memory_order_release);
 +    if (!g.started)
++    {
++        g.runtime = nullptr;
++        g.memory = nullptr;
 +        return;
++    }
 +    {
 +        std::lock_guard<std::mutex> lock(g.mutex);
 +        g.stop = true;
@@ -13805,13 +14482,15 @@ index 0000000..6f6e6ae
 +    g.doneCount.store(0);
 +    g.applied = 0;
 +    g.outstanding[0] = g.outstanding[1] = g.outstanding[2] = 0;
++    g.runtime = nullptr;
++    g.memory = nullptr;
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_worker.h b/ps2xRuntime/src/lib/ps2_vif1_worker.h
 new file mode 100644
-index 0000000..e00d4ca
+index 0000000..880b713
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_vif1_worker.h
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,138 @@
 +#pragma once
 +
 +#include <atomic>
@@ -13877,10 +14556,17 @@ index 0000000..e00d4ca
 +// EE thread: FBRST as the VU1 D/T-bit stop enables see it (sampled by the scheduler each vblank).
 +void ps2Vif1SetFbrst(uint32_t fbrst);
 +
++enum class Vif1VuCallResult : uint8_t
++{
++    NotHandled,
++    Completed,
++    Failed
++};
++
 +// MSCAL / MSCNT of the VIF1 stream: run the host VU1 on the worker thread (directly when already there, else as a
-+// blocking call on the worker). Returns false when threaded mode is off (caller uses the runtime callback).
-+bool ps2Vif1Mscal(uint32_t startPc, uint32_t top, uint32_t itop);
-+bool ps2Vif1Mscnt(uint32_t top, uint32_t itop);
++// blocking call on the worker).
++Vif1VuCallResult ps2Vif1Mscal(uint32_t startPc, uint32_t top, uint32_t itop);
++Vif1VuCallResult ps2Vif1Mscnt(uint32_t top, uint32_t itop);
 +
 +void ps2Vif1WorkerShutdown();
 +
@@ -13906,9 +14592,8 @@ index 0000000..e00d4ca
 +// drain (and its mutex) after every MMIO/scratchpad store. Defined in ps2_memory.cpp.
 +extern std::atomic<uint32_t> g_ps2CompletedDmacPending;
 +
-+// PS2X_CHAIN_VERIFY=1 (measurement aid for a zero-copy DMA chain): the walk registers every copied segment with its host
-+// source pointer; when the buffer is recycled (job finished) the copy is compared with the live source and the
-+// mismatches (source overwritten by the guest between the CHCR store and job completion) are counted per DMAtag id.
++// VIF1 UNPACK provenance registers copied DMA segments while tracing is enabled. PS2X_CHAIN_VERIFY=1 additionally
++// compares each copy with its live source when the buffer is recycled and counts guest overwrites per DMAtag id.
 +struct ChainVerifySeg
 +{
 +    const uint8_t *src;
@@ -13924,9 +14609,25 @@ index 0000000..e00d4ca
 +    uint8_t aspAfter;
 +    uint8_t kind; // 0 = tag payload, 1 = TTE upper 64 bits
 +};
++struct ChainSourceInfo
++{
++    uint32_t sourceAddress = 0u;
++    uint32_t segmentSourceAddress = 0u;
++    uint32_t segmentBufferOffset = 0u;
++    uint32_t segmentSize = 0u;
++    uint32_t tagAddress = 0u;
++    uint32_t nextTagAddress = 0u;
++    uint32_t asr0 = 0u;
++    uint32_t asr1 = 0u;
++    uint8_t tagId = 0u;
++    uint8_t aspBefore = 0u;
++    uint8_t aspAfter = 0u;
++    uint8_t kind = 0u;
++};
 +bool ps2ChainVerifyEnabled();
 +void ps2ChainVerifyRegister(const uint8_t *bufData, std::vector<ChainVerifySeg> &&segs);
 +void ps2ChainVerifyCheck(const uint8_t *bufData);
++bool ps2ChainLookupSource(const uint8_t *bufData, uint32_t offset, ChainSourceInfo &out);
 +void ps2ChainVerifyReportUnknown(const uint8_t *bufData, uint32_t offset, uint32_t command);
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_worker_win.cpp b/ps2xRuntime/src/lib/ps2_vif1_worker_win.cpp
 new file mode 100644
@@ -14474,10 +15175,94 @@ index 0458a8c..113cc88 100644
          {
              std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
 diff --git a/ps2xTest/src/ps2_memory_tests.cpp b/ps2xTest/src/ps2_memory_tests.cpp
-index 0b22fe0..925e534 100644
+index 0b22fe0..d170fbe 100644
 --- a/ps2xTest/src/ps2_memory_tests.cpp
 +++ b/ps2xTest/src/ps2_memory_tests.cpp
-@@ -410,6 +410,269 @@ void register_ps2_memory_tests()
+@@ -1,19 +1,83 @@
+ #include "MiniTest.h"
+ #include "runtime/ps2_memory.h"
++#include "runtime/ps2_host_vu.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/ps2_gs_psmct32.h"
+ #include "ps2_runtime.h"
+ #include "ps2_runtime_macros.h"
+ #include "Stubs/DMA.h"
+ #include "Stubs/GS.h"
++#include "ps2_vif1_worker.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
++#include <optional>
++#include <string>
+ #include <vector>
+ 
+ namespace
+ {
++    bool failingHostMscal(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t *)
++    {
++        return false;
++    }
++
++    bool successfulHostMscnt(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t *)
++    {
++        return true;
++    }
++
++    class ScopedHostVu1
++    {
++    public:
++        explicit ScopedHostVu1(const PS2HostVu1 &hooks) : m_previous(ps2HostVu1())
++        {
++            ps2SetHostVu1(hooks);
++        }
++
++        ~ScopedHostVu1()
++        {
++            ps2SetHostVu1(m_previous);
++        }
++
++    private:
++        PS2HostVu1 m_previous;
++    };
++
++    class ScopedEnvironmentVariable
++    {
++    public:
++        ScopedEnvironmentVariable(const char *name, const char *value) : m_name(name)
++        {
++            if (const char *oldValue = std::getenv(name))
++                m_oldValue = oldValue;
++#ifdef _WIN32
++            _putenv_s(name, value);
++#else
++            setenv(name, value, 1);
++#endif
++        }
++
++        ~ScopedEnvironmentVariable()
++        {
++#ifdef _WIN32
++            _putenv_s(m_name.c_str(), m_oldValue ? m_oldValue->c_str() : "");
++#else
++            if (m_oldValue)
++                setenv(m_name.c_str(), m_oldValue->c_str(), 1);
++            else
++                unsetenv(m_name.c_str());
++#endif
++        }
++
++    private:
++        std::string m_name;
++        std::optional<std::string> m_oldValue;
++    };
++
+     uint32_t makeVifCmd(uint8_t opcode, uint8_t num, uint16_t imm)
+     {
+         return (static_cast<uint32_t>(opcode) << 24) |
+@@ -410,6 +474,447 @@ void register_ps2_memory_tests()
              t.IsTrue(matches, "MPG num=0 should copy 2048 bytes into VU1 code memory");
          });
  
@@ -14744,10 +15529,196 @@ index 0b22fe0..925e534 100644
 +                     "reset should discard the pending command's I-bit");
 +        });
 +
++        tc.Run("VIF1 callback failure aborts remaining commands", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "VIF1 failure fixture should initialize");
++
++            uint32_t mscalCalls = 0u;
++            uint32_t failures = 0u;
++            mem.setVu1MscalCallback([&](uint32_t, uint32_t, uint32_t)
++            {
++                ++mscalCalls;
++                return false;
++            });
++            mem.setVif1FailureCallback([&] { ++failures; });
++
++            std::vector<uint8_t> packet;
++            appendU32(packet, makeVifCmd(0x14u, 0u, 3u));
++            appendU32(packet, makeVifCmd(0x07u, 0u, 0x2468u));
++
++            t.IsFalse(mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size())),
++                      "a failed MSCAL callback should fail the VIF1 stream");
++            t.Equals(mscalCalls, 1u, "failed MSCAL should run exactly once");
++            t.Equals(failures, 1u, "failed MSCAL should report one fatal VIF1 failure");
++            t.Equals(mem.vif1_regs.mark, 0u, "commands after a failed MSCAL should not execute");
++        });
++
++        tc.Run("VIF1 fragmented callback failure propagates", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "fragmented VIF1 failure fixture should initialize");
++
++            uint32_t mscalCalls = 0u;
++            mem.setVu1MscalCallback([&](uint32_t, uint32_t, uint32_t)
++            {
++                ++mscalCalls;
++                return false;
++            });
++
++            std::vector<uint8_t> packet;
++            appendU32(packet, makeVifCmd(0x14u, 0u, 4u));
++            appendU32(packet, makeVifCmd(0x07u, 0u, 0x1357u));
++
++            t.IsTrue(mem.processVIF1Data(packet.data(), 2u),
++                     "an incomplete VIFcode should remain pending without failing");
++            t.Equals(mscalCalls, 0u, "an incomplete MSCAL should not run");
++            t.IsFalse(mem.processVIF1Data(packet.data() + 2u, static_cast<uint32_t>(packet.size()) - 2u),
++                      "the reassembled failed MSCAL should fail the VIF1 stream");
++            t.Equals(mscalCalls, 1u, "the reassembled MSCAL should run exactly once");
++            t.Equals(mem.vif1_regs.mark, 0u, "commands after the reassembled failure should not execute");
++        });
++
++        tc.Run("VIF1 UNPACK trace identifies TOP header guest source", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "VIF1 UNPACK trace fixture should initialize");
++            mem.setVif1UnpackTraceEnabled(true);
++            mem.vif1_regs.tops = 0x100u;
++            constexpr uint32_t futureRunTop = 0x300u;
++            const uint32_t headerQw = (futureRunTop + 473u) & 0x3FFu;
++            constexpr uint32_t sourceAddress = 0x2000u;
++
++            std::vector<uint8_t> packet;
++            appendU32(packet, makeVifCmd(0x6Cu, 1u, static_cast<uint16_t>(headerQw)));
++            appendU32(packet, 0x11111111u);
++            appendU32(packet, 0x22222222u);
++            appendU32(packet, 0x3BAF3BAFu);
++            appendU32(packet, 0x44444444u);
++            std::memcpy(mem.getRDRAM() + sourceAddress, packet.data(), packet.size());
++
++            t.IsTrue(mem.processVIF1Data(sourceAddress, static_cast<uint32_t>(packet.size())),
++                     "traced UNPACK should complete");
++
++            const Vif1UnpackTrace &trace = mem.m_vif1HeaderWriter[headerQw];
++            t.Equals(trace.sequence, 1ull, "header writer should retain the first traced UNPACK");
++            t.Equals(trace.tops, 0x100u,
++                     "writer should survive a later TOP change instead of tracing only the current header");
++            t.Equals(trace.destinationQw, headerQw, "trace should record the UNPACK destination");
++            t.Equals(trace.watchedQw, headerQw, "trace should watch TOP+473");
++            t.Equals(trace.watchedWriteIndex, 0u, "first UNPACK vector should write the watched header");
++            t.Equals(static_cast<uint32_t>(trace.watchedSourceKind),
++                     static_cast<uint32_t>(Vif1UnpackSourceKind::GuestData),
++                     "header z should be attributed to guest data");
++            t.IsTrue(trace.payloadSourceMapped, "UNPACK payload should map to guest memory");
++            t.Equals(trace.payloadSourceAddress, sourceAddress + 4u,
++                     "payload mapping should begin after the VIFcode");
++            t.IsTrue(trace.watchedSourceMapped, "header z source should map to guest memory");
++            t.Equals(trace.watchedSourceAddress, sourceAddress + 12u,
++                     "header z should map to the third V4-32 payload word");
++            uint32_t headerZ = 0u;
++            std::memcpy(&headerZ, mem.getVU1Data() + headerQw * 16u + 8u, sizeof(headerZ));
++            t.Equals(headerZ, 0x3BAF3BAFu, "tracing should preserve the UNPACK result");
++        });
++
++        tc.Run("VIF1 provenance lookup does not require chain verification", [](TestCase &t)
++        {
++            std::array<uint8_t, 16u> source{};
++            std::array<uint8_t, 16u> copy{};
++            std::vector<ChainVerifySeg> segments;
++            segments.push_back({source.data(), static_cast<uint32_t>(source.size()), 0u, 3u,
++                                0x2400u, 0x1800u, 0x1810u, 0u, 0u, 0u, 0u, 0u});
++            ps2ChainVerifyRegister(copy.data(), std::move(segments));
++
++            ChainSourceInfo info;
++            t.IsTrue(ps2ChainLookupSource(copy.data(), 8u, info),
++                     "registered provenance should be available without post-job verification");
++            t.Equals(info.sourceAddress, 0x2408u,
++                     "provenance should map the copied byte to its guest source");
++            t.Equals(info.tagAddress, 0x1800u, "provenance should retain its DMA tag");
++
++            ps2ChainVerifyCheck(copy.data());
++            t.IsFalse(ps2ChainLookupSource(copy.data(), 8u, info),
++                      "releasing the copied buffer should remove its provenance");
++        });
++
++        tc.Run("VIF1 stop-on-unknown fails without DMA completion", [](TestCase &t)
++        {
++            ScopedEnvironmentVariable stopOnUnknown("PS2X_VIF1_STOP_ON_UNKNOWN", "1");
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "unknown-command fixture should initialize");
++
++            uint32_t failures = 0u;
++            mem.setVif1FailureCallback([&] { ++failures; });
++            PS2Memory::PendingTransfer transfer;
++            appendU32(transfer.chainData, makeVifCmd(0x12u, 0u, 0u));
++            appendU32(transfer.chainData, makeVifCmd(0x07u, 0u, 0x4321u));
++            mem.m_pendingVif1Transfers.push_back(std::move(transfer));
++            mem.m_ioRegisters[0x10009000u] = 0x100u;
++            mem.m_ioRegisters[0x10009020u] = 1u;
++
++            t.IsFalse(mem.processPendingTransfers(), "an unknown command should fail the pending VIF1 transfer");
++            t.Equals(failures, 1u, "unknown command should report one fatal VIF1 failure");
++            t.Equals(mem.m_vif1UnknownCount.load(), 1ull, "unknown command count should update without DMA stats");
++            t.Equals(mem.vif1_regs.mark, 0u, "commands after an unknown command should not execute");
++            t.Equals(mem.m_ioRegisters[0x1000E010u] & (1u << 1), 0u,
++                     "failed VIF1 transfer should not raise D_STAT completion");
++            t.Equals(mem.m_ioRegisters[0x10009000u] & 0x100u, 0x100u,
++                     "failed VIF1 transfer should leave CHCR busy");
++            t.Equals(mem.m_ioRegisters[0x10009020u], 1u,
++                     "failed VIF1 transfer should leave QWC pending");
++        });
++
++        tc.Run("VIF1 worker failure does not post DMA completion", [](TestCase &t)
++        {
++            alignas(16) std::array<uint8_t, PS2_VU1_CODE_SIZE> vuCode{};
++            alignas(16) std::array<uint8_t, PS2_VU1_DATA_SIZE> vuData{};
++            PS2HostVu1 hooks;
++            hooks.codeMem = vuCode.data();
++            hooks.dataMem = vuData.data();
++            hooks.mscal = &failingHostMscal;
++            hooks.mscnt = &successfulHostMscnt;
++            ScopedHostVu1 scopedHost(hooks);
++
++            PS2Runtime runtime;
++            t.IsTrue(runtime.memory().initialize(), "worker failure memory should initialize");
++            t.IsTrue(runtime.syncCoreSubsystems(), "worker failure runtime should bind");
++            PS2Memory &mem = runtime.memory();
++
++            PS2Memory::PendingTransfer transfer;
++            appendU32(transfer.chainData, makeVifCmd(0x14u, 0u, 3u));
++            appendU32(transfer.chainData, makeVifCmd(0x07u, 0u, 0x4321u));
++            mem.m_pendingVif1Transfers.push_back(std::move(transfer));
++            mem.m_ioRegisters[0x10009000u] = 0x100u;
++            mem.m_ioRegisters[0x10009020u] = 1u;
++
++            t.IsTrue(ps2Vif1DispatchAsync(mem), "VIF1 transfer should dispatch to the worker");
++            ps2Vif1Barrier(Vif1BarrierReason::Other);
++
++            t.IsTrue(runtime.hasFatalError(), "failed worker VU call should request a fatal runtime stop");
++            t.Equals(mem.vif1_regs.mark, 0u, "worker should not execute commands after failed MSCAL");
++            t.Equals(mem.m_ioRegisters[0x1000E010u] & (1u << 1), 0u,
++                     "failed worker job should not raise D_STAT completion");
++            t.Equals(mem.m_ioRegisters[0x10009000u] & 0x100u, 0x100u,
++                     "failed worker job should leave CHCR busy");
++            t.Equals(mem.m_ioRegisters[0x10009020u], 1u,
++                     "failed worker job should leave QWC pending");
++            t.IsTrue(ps2Vif1ChannelBusy(0x10009000u),
++                     "failed worker job should remain outstanding rather than appear completed");
++        });
++
          tc.Run("VIF UNPACK num zero uploads 256 vectors", [](TestCase &t)
          {
              PS2Memory mem;
-@@ -1723,6 +1986,49 @@ void register_ps2_memory_tests()
+@@ -812,6 +1317,7 @@ void register_ps2_memory_tests()
+             mem.setVu1MscalCallback([&](uint32_t startPC, uint32_t top, uint32_t itop)
+             {
+                 mscalCalls.push_back({startPC, top, itop});
++                return true;
+             });
+ 
+             const uint32_t offsetCmd = makeVifCmd(0x02u, 0u, 0x0022u);
+@@ -1723,6 +2229,49 @@ void register_ps2_memory_tests()
              t.IsTrue(secondQwOk, "END payload should follow CALL payload");
          });
  
@@ -14797,7 +15768,7 @@ index 0b22fe0..925e534 100644
          tc.Run("GIF DMA chain RET transfers payload and resumes after CALL", [](TestCase &t)
          {
              PS2Memory mem;
-@@ -2138,9 +2444,10 @@ void register_ps2_memory_tests()
+@@ -2138,9 +2687,10 @@ void register_ps2_memory_tests()
              gs.writeRegister(GS_REG_TRXDIR, 0ull);
  
              std::vector<uint8_t> packet;
@@ -14809,7 +15780,7 @@ index 0b22fe0..925e534 100644
              for (uint32_t i = 0; i < 16u; ++i)
              {
                  packet.push_back(static_cast<uint8_t>(0xA0u + i));
-@@ -2194,6 +2501,7 @@ void register_ps2_memory_tests()
+@@ -2194,6 +2744,7 @@ void register_ps2_memory_tests()
              appendU64(packet, GS_REG_TEXA);
              appendU64(packet, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
              appendU64(packet, 0ull);
@@ -14948,7 +15919,7 @@ index 86e5e3f..15e4e0d 100644
              std::error_code removeError;
              std::filesystem::remove(elfPath, removeError);
 diff --git a/ps2xTest/src/ps2_runtime_expansion_tests.cpp b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
-index 4772f3f..52a9af5 100644
+index 4772f3f..857c54c 100644
 --- a/ps2xTest/src/ps2_runtime_expansion_tests.cpp
 +++ b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
 @@ -184,6 +184,8 @@ namespace
@@ -15053,6 +16024,14 @@ index 4772f3f..52a9af5 100644
          tc.Run("sceSdRemote isolates voice transfers from block streaming state", [](TestCase &t)
          {
              std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+@@ -1107,6 +1172,7 @@ void register_ps2_runtime_expansion_tests()
+                 callbackTop = top;
+                 callbackItop = itop;
+                 ++callbackCount;
++                return true;
+             });
+ 
+             const uint32_t mscal = makeVifCmd(0x14u, 0u, 3u); // start PC = 3 * 8
 diff --git a/ps2xTest/src/ps2_runtime_interrupt_tests.cpp b/ps2xTest/src/ps2_runtime_interrupt_tests.cpp
 index 4261bfa..f7a1739 100644
 --- a/ps2xTest/src/ps2_runtime_interrupt_tests.cpp
@@ -15360,10 +16339,18 @@ index aace83c..a70dc55 100644
          {
              TestEnv env;
 diff --git a/ps2xTest/src/ps2_sif_rpc_tests.cpp b/ps2xTest/src/ps2_sif_rpc_tests.cpp
-index 7242e65..c99c049 100644
+index 7242e65..18b885f 100644
 --- a/ps2xTest/src/ps2_sif_rpc_tests.cpp
 +++ b/ps2xTest/src/ps2_sif_rpc_tests.cpp
-@@ -193,14 +193,14 @@ void register_ps2_sif_rpc_tests()
+@@ -5,6 +5,7 @@
+ #include "ps2_syscalls.h"
+ #include "ps2_stubs.h"
+ #include "runtime/ee_scheduler.h"
++#include "runtime/ps2_host_arena.h"
+ 
+ #include <array>
+ #include <cstdint>
+@@ -193,14 +194,14 @@ void register_ps2_sif_rpc_tests()
          {
              TestEnv env;
  
@@ -15383,3 +16370,87 @@ index 7242e65..c99c049 100644
          });
  
          tc.Run("SifLoadModule validates ROM modules and activates their HLE service", [](TestCase &t)
+@@ -257,6 +258,63 @@ void register_ps2_sif_rpc_tests()
+                      "client server pointer must stay null until the emulated IRX registers its SID");
+         });
+ 
++        tc.Run("relocated HLE pools keep RPC descriptor writes out of the default region", [](TestCase &t)
++        {
++            // Killzone's heap owns RAM up to 32 MB; the default pools at 0x01F00000 are live heap there, and every
++            // sceSifCallRpc writes the bound server descriptor. A host-selected base must take all of those writes.
++            struct PoolBaseGuard
++            {
++                uint32_t saved = ps2RuntimeHlePoolBase();
++                ~PoolBaseGuard() { ps2SetRuntimeHlePools(saved); }
++            } guard;
++
++            TestEnv env;
++            const auto mcservModule = env.runtime.loadIopModule("rom0:MCSERV");
++            t.IsTrue(mcservModule.moduleId > 0, "MCSERV test should load its IOP module first");
++
++            constexpr uint32_t kDefaultPoolBase = 0x01F00000u;
++            constexpr uint32_t kPoolBase = 0x00200000u;
++            constexpr uint32_t kClientAddr = 0x00021F00u;
++            constexpr uint32_t kSendAddr = 0x00034000u;
++            constexpr uint32_t kRecvAddr = 0x00035000u;
++            const uint32_t poolBytes = ps2RuntimeHlePoolBytes();
++            ps2SetRuntimeHlePools(kPoolBase);
++            t.Equals(ps2RuntimeHlePoolBase(), kPoolBase, "pool base should be selectable");
++            std::memset(env.rdram.data() + kDefaultPoolBase, 0xA5, poolBytes);
++
++            SifInitRpc(env.rdram.data(), &env.ctx, &env.runtime);
++            setRegU32(env.ctx, 4, kClientAddr);
++            setRegU32(env.ctx, 5, IOP_SID_MCSERV);
++            setRegU32(env.ctx, 6, 0u);
++            SifBindRpc(env.rdram.data(), &env.ctx, &env.runtime);
++            t.Equals(getRegS32(env.ctx, 2), KE_OK, "SifBindRpc should succeed");
++            const SifRpcClientData client = readGuestStruct<SifRpcClientData>(env.rdram.data(), kClientAddr);
++            t.IsTrue(client.server >= kPoolBase && client.server < kPoolBase + poolBytes,
++                     "the HLE server descriptor should come from the relocated pool");
++
++            McDescParam init{};
++            writeGuestStruct(env.rdram.data(), kSendAddr, init);
++            setRegU32(env.ctx, 4, kClientAddr);
++            setRegU32(env.ctx, 5, 0xFEu);
++            setRegU32(env.ctx, 6, 0u);
++            setRegU32(env.ctx, 7, kSendAddr);
++            setRegU32(env.ctx, 8, sizeof(McDescParam));
++            setRegU32(env.ctx, 9, kRecvAddr);
++            setRegU32(env.ctx, 10, 12u);
++            setRegU32(env.ctx, 11, 0u);
++            setRegU32(env.ctx, 29, K_STACK_ADDR);
++            SifCallRpc(env.rdram.data(), &env.ctx, &env.runtime);
++            t.Equals(getRegS32(env.ctx, 2), KE_OK, "SifCallRpc should succeed");
++            const SifRpcServerData server = readGuestStruct<SifRpcServerData>(env.rdram.data(), client.server);
++            t.Equals(server.client, kClientAddr, "the call should update the relocated descriptor");
++            t.Equals(server.rpc_number, 0xFE, "the call should record its function in the relocated descriptor");
++
++            bool untouched = true;
++            for (uint32_t i = 0; i < poolBytes; ++i)
++                untouched = untouched && env.rdram[kDefaultPoolBase + i] == 0xA5u;
++            t.IsTrue(untouched, "no RPC bookkeeping may be written to the default pool region");
++        });
++
+         tc.Run("register bind call updates descriptors and payload", [](TestCase &t)
+         {
+             TestEnv env;
+diff --git a/ps2xTest/src/ps2_vu1_tests.cpp b/ps2xTest/src/ps2_vu1_tests.cpp
+index 0754b69..9b4a08c 100644
+--- a/ps2xTest/src/ps2_vu1_tests.cpp
++++ b/ps2xTest/src/ps2_vu1_tests.cpp
+@@ -1108,6 +1108,7 @@ void register_ps2_vu1_tests()
+                             top,
+                             itop,
+                             1u);
++                return true;
+             });
+ 
+             uploadVu1Mpg(fx.mem, 0u, makeVuIaddiu(1u, 0u, 1), kVuUpperNop);
+@@ -1429,6 +1430,7 @@ void register_ps2_vu1_tests()
+                             top,
+                             itop,
+                             3u);
++                return true;
+             });
+ 
+             const uint32_t mscalCmd = makeVifCmd(0x14u, 0u, 0u);

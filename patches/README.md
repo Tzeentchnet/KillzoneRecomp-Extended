@@ -766,6 +766,12 @@ resulting tree to equal the pinned submodule tree.
   intervals fell from 36/36 to 2/0. Three normal controls covered 59.855-59.927 FPS and 17.182-17.276 ms p99. Both
   instrumented arms emitted 63 report batches without dropped keys; `nested_calls=0` limits the current evidence to
   outer scheduler dispatch attribution. The current instrumented standalone suite passes 456/456.
+- **0047-fix-runtime-bound-VIF1-work-and-relocate-HLE-pools.patch** - adds `ps2SetRuntimeHlePools()`, which moves the HLE
+  kernel's fixed guest-RAM pools (SIF RPC packets, server descriptors, TLS blocks, boot-mode table) away from their
+  default `0x01F00000` base. That default is inside Killzone's heap, so each `sceSifCallRpc` could overwrite live game
+  objects; the port moves the pools to `0x00020000`. The patch also carries VIF1 parse and VU1 watchdog failures
+  through to DMA completion, so a failed job stays outstanding instead of reporting success, and adds opt-in UNPACK
+  provenance tracing. The standalone suite passes 463/463.
 - **experimental/ee-di-interrupt-gate.diff** (not applied; `git apply --directory=ext/PS2Recomp`) - makes
   `EeScheduler` honour Status.EIE: while the running context is inside `di`/`ei`, pending interrupt, SIF and stream
   invocations, time-slice preemption and event-driven thread switches wait for `ei` (50 ms safety valve,

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-11-13",
+  "generated_at": "2026-12-22",
   "project": {
     "repository": "https://github.com/Tzeentchnet/KillzoneRecomp-Extended.git",
     "audited_baseline": "8dcb545d72ea3542023f4f5bcab00ef4240c05c7",
@@ -10,12 +10,12 @@
     "repository_path": "ext/PS2Recomp",
     "patch_directory": "patches/ps2recomp",
     "base_commit": "75d729ce40d7eed9649fd4bb05628dee520f3d0c",
-    "target_commit": "bf7d2d5ca364130a166b35d6a6dd697dff1bc046",
-    "target_tree": "227a86f849e128b0694f7e8ffcd9072ae05235cf",
+    "target_commit": "e353832c8275eab0261d6165c4db51b0ee7ccadb",
+    "target_tree": "01a9e3ab2d37d900bd6d1593b36061a6ce9acd4f",
     "canonical_patch": {
       "path": "patches/ps2recomp/combined.lock.diff",
-      "changed_paths": 86,
-      "sha256": "5de606778831b524171eda45a8e082499c9609a88effab8cb0c06d492014c931"
+      "changed_paths": 90,
+      "sha256": "1e8778adc395dca94437c64e14f153fca0b04eebb128cbdafb8fc830ace55843"
     },
     "patches": [
       {
@@ -197,6 +197,10 @@
       {
         "path": "0046-Batch-EE-profiler-report-output.patch",
         "sha256": "4f28292ab030d48ea05762458e1124459c55fa3e7d6eeed643e37f8a5d18059d"
+      },
+      {
+        "path": "0047-fix-runtime-bound-VIF1-work-and-relocate-HLE-pools.patch",
+        "sha256": "b9727843e53de7bc688aeedba674d567e163db5e940a0dd1d921649a0e33c631"
       }
     ]
   },
@@ -205,7 +209,7 @@
       "id": "ps2recomp",
       "kind": "git-submodule",
       "source_url": "https://github.com/Tzeentchnet/PS2Recomp.git",
-      "revision": "bf7d2d5ca364130a166b35d6a6dd697dff1bc046",
+      "revision": "e353832c8275eab0261d6165c4db51b0ee7ccadb",
       "publication_status": "published",
       "license": "GPL-3.0-only",
       "redistribution": "Copyleft; distribute corresponding source and notices.",
