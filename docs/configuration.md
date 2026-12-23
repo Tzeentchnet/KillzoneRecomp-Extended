@@ -60,7 +60,8 @@ preserved, and saves retain the disc path and all bindings. A build refuses to o
 - `LodScale=1..4` moves detailed model LODs farther from the camera. Values above 1 are experimental and default to
   off (`1`); return to `1` if level loading or pause-menu stability regresses.
 - `FieldOfView` and `WeaponFieldOfView` are horizontal degrees measured at 16:9. `0` keeps the game defaults
-  (approximately 87 degrees world and 73 degrees weapon). Zooming retains its tangent-space magnification.
+  (approximately 87 degrees world and 73 degrees weapon). Zooming retains its tangent-space magnification. Models
+  keep the detail they have at the original field of view; `KZ_FOV_LOD=0` turns that off for comparison.
   `Fov` and `WeaponFov` remain accepted migration aliases; canonical names win and are written on save.
 
 ### Automatic render scale and 60 FPS headroom
@@ -205,6 +206,10 @@ distance, and 30% sharpening.
 - The Display tab's **External frame generation** preset selects borderless window, V-Sync off, and a frame rate of
   half the monitor refresh (at least 60 fps) for Lossless Scaling, AMD AFMF, or NVIDIA Smooth Motion. It does not
   change even frame pacing. See [frame generation](frame-generation.md#external-frame-generation-lossless-scaling).
+- **Language** (`[Game] Language=english|french|german|spanish|italian|dutch`, default `english`) is the console
+  system language that the six-language PAL disc SCES-52004 reads at startup. The launcher shows it only for that
+  disc; the US disc is English only and SCES-52893 has its own language picker. `KZ_LANGUAGE` overrides it for one
+  run.
 - **Show FPS** displays a counter in the top-left corner.
 - **Skip intro movies** skips the long boot intro. Story cutscenes, menu backgrounds, and attract movies are unchanged.
 - **Skip logos** separately skips the Sony and Guerrilla logo screens.

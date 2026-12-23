@@ -37,5 +37,5 @@
       "url": "https://github.com/drakolordx7/KillzoneRecomp"
     }
   ],
-  "notes": "The Windows x64 test build supports boot, movies, menus, profile creation, campaign gameplay, save/load, mouse and keyboard, controllers, and high-refresh timing. Multiplayer is not implemented, and intermittent audio dropouts remain under investigation."
+  "notes": "The Windows x64 test build supports boot, movies, menus, profile creation, campaign gameplay, save/load, mouse and keyboard, controllers, high-refresh timing, an adjustable field of view, and a language setting for the six-language European disc (SCES-52004). Multiplayer is not implemented, and intermittent audio dropouts remain under investigation."
 }
