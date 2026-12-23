@@ -210,10 +210,10 @@
       "kind": "git-submodule",
       "source_url": "https://github.com/Tzeentchnet/PS2Recomp.git",
       "revision": "e258226a0d9017dc1192a32f0687bf088fc46208",
-      "publication_status": "unpublished",
+      "publication_status": "published",
       "license": "GPL-3.0-only",
       "redistribution": "Copyleft; distribute corresponding source and notices.",
-      "acquisition": "Play-test only: this revision is on the local branch sync/upstream-2026-12-22 and has not been published.",
+      "acquisition": "Play-test only. Fetch the exact revision from the source URL; it is published on branch sync/upstream-2026-12-22.",
       "local": {
         "path": "ext/PS2Recomp",
         "required_in_strict": true,
