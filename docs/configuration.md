@@ -241,3 +241,17 @@ KZ_FRONTEND_LOG=1
 
 Use the native campaign menu with exact `Shooterman` for supported all-map testing. Direct chapter selection remains
 a diagnostic convenience rather than a release-qualification path.
+
+## External renderer
+
+`KZ_BRIDGE=1` lets another program draw the world. For every frame, the game then writes the camera, fog, open stream
+files and drawn meshes to shared memory named `Local\KillzoneBridge`. Nothing comes back from the other program, and the
+game looks and plays the same.
+
+```text
+KZ_BRIDGE=0|1|<name of the memory>
+```
+
+It is off by default, and nothing is hooked or allocated then. It needs Windows and the US disc; otherwise the game
+prints why the bridge is off and runs as usual. Use a name to run several games side by side. The format is in
+[`src/kz_bridge_format.h`](../src/kz_bridge_format.h). There is no setting for it in the launcher or `killzone.ini` yet.

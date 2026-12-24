@@ -23,6 +23,7 @@ extern "C" int __llvm_profile_write_file(void);
 #include "kz_vu.h"
 #include "kz_ipu.h"
 #include "kz_aim.h"
+#include "kz_bridge.h"
 #include "kz_movies.h"
 #include "kz_post.h"
 #include "kz_widescreen.h"
@@ -161,6 +162,7 @@ namespace
         failures += kzMoviesSelfTest();
         failures += kzGsSelfTest();
         failures += kzPostSelfTest();
+        failures += kzBridgeSelfTest();
         kzInputInit(std::filesystem::temp_directory_path() / "kz_missing.ini");
         failures += kzInputSelfTest();
         failures += kzPromptsSelfTest();
@@ -428,6 +430,7 @@ int main(int argc, char *argv[])
         kzLanguageInstall(runtime, kzRegion(), cfg.language);
         kzAimInstall(runtime);
         kzTimeFixInstall(runtime);
+        kzBridgeInstall(runtime); // KZ_BRIDGE only; before the hooks that change what it reads
         kzPostInstall(runtime);
         kzWin06WatchInstall(runtime); // KZ_WIN06_WATCH=1 only
         // Ultrawide hooks only when an ultrawide aspect or a field of view other than the game's is chosen (or forced for tests):
