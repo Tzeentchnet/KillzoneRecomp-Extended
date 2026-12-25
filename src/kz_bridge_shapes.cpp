@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <utility>
 
 // What is read, and where (SCUS-97402):
 //   The render context is in the scratchpad: +0x10 the viewport in pixels (left, top, right, bottom), +0x8C what it is for
@@ -17,8 +18,15 @@
 //   +0x1C how many), with the layer at +0xC.
 //   A texture: +0x10 its palette, +0x20 how many pieces the pixels are in (0: they are only in the GS), +0x28 where they are (address, count of 16
 //   bytes), +0x80 width, +0x84 height, +0x88 format. A palette has its colours at +0x10.
+//   A movie's player: +0x28 what it knows about the movie, there +0x54 the number of the picture; +0x194 the display list that
+//   sends the picture to the GS. The part of a frame that shows a movie calls that list.
+//   A copy of a picture: +0x4 the texture to read, +0x8 the one to write, +0x10 the part to read as four floats, +0x40 how the
+//   two are mixed (5: by alpha), +0x48 the colour that everything is multiplied by.
 //   The colour grade: +0xC contrast, +0x10 brightness, +0x14 how much of it, +0x20, +0x30 and +0x40 the colours for shadows,
 //   middle tones and highlights as four floats, +0x50 a palette to use instead of all that.
+//   The bar of the loading screen: 0x55A9D4 how far the game is and 0x55A9D8 how far the bar is, 0x55A978 its colour,
+//   0x514018 where it is and 0x559298 how high, for four kinds of pictures. *0x559178 has the settings: +0x30 is 1 for more
+//   lines, +0x34 is 1 for a wide picture.
 namespace kz_bridge
 {
     namespace
@@ -27,6 +35,13 @@ namespace kz_bridge
         constexpr uint32_t kCommandBuffer = 0x70003D3Cu;
         constexpr uint32_t kBatchAttributes = 0x0055DD08u;
         constexpr uint32_t kBatchStart = 0x0055DD28u;
+        constexpr uint32_t kThirdBuffer = 0x0055DA60u; // the texture for the buffer of the GS that movies are sent to
+        constexpr uint32_t kDefaultMaterial = 0x0055DF38u;
+        constexpr uint32_t kSettingsPtr = 0x00559178u;
+        constexpr uint32_t kProgress = 0x0055A9D4u;
+        constexpr uint32_t kProgressColour = 0x0055A978u;
+        constexpr uint32_t kProgressTops = 0x00514018u;
+        constexpr uint32_t kProgressHeights = 0x00559298u;
         constexpr uint32_t kMaxBatch = 256u;
         constexpr uint32_t kMaxTextureSide = 1024u;
         constexpr uint32_t kMaxLayersOfShape = 8u;
@@ -120,6 +135,54 @@ namespace kz_bridge
         }
 
         uint64_t mix(uint64_t hash, uint64_t value) { return (hash ^ value) * 0x100000001B3ull ^ (hash >> 29); }
+
+        // A picture that only the GS has: one of a movie, or the one behind a dialog.
+        bool isOnlyInGs(const Guest &guest, uint32_t texture)
+        {
+            const uint32_t pieces = texture ? guest.word(texture + 0x28u) : 0u;
+            return pieces && guest.word(texture + 0x20u) && !guest.word(pieces) && guest.read<uint16_t>(texture + 0x80u);
+        }
+
+        // A part of a picture with 32 bits per pixel, in rows.
+        struct Tile
+        {
+            uint32_t address, x, y, width, height;
+        };
+
+        // What a display list sends to the GS. Empty if it is something else than such pictures.
+        std::vector<Tile> readUpload(const Guest &guest, uint32_t list)
+        {
+            constexpr uint32_t kNext = 1u, kElsewhere = 3u, kPosition = 0x51u, kSize = 0x52u;
+            std::vector<Tile> tiles;
+            Tile tile{};
+            for (uint32_t i = 0; i < 1024u; ++i)
+            {
+                const uint32_t tag = guest.word(list), kind = tag >> 28 & 7u, size = (tag & 0xFFFFu) * 16u;
+                if (kind == kNext)
+                {
+                    for (uint32_t offset = 16u; offset <= size; offset += 16u)
+                    {
+                        const auto value = guest.read<std::array<uint32_t, 4>>(list + offset); // for the register in the third one
+                        if (value[2] == kPosition && !value[3])
+                            tile.x = value[1] & 0x7FFu, tile.y = value[1] >> 16 & 0x7FFu;
+                        else if (value[2] == kSize && !value[3])
+                            tile.width = value[0] & 0xFFFu, tile.height = value[1] & 0xFFFu;
+                    }
+                    list += 16u + size;
+                }
+                else if (kind == kElsewhere)
+                {
+                    if (!size || tile.width * tile.height * 4u != size)
+                        return {};
+                    tile.address = guest.word(list + 4u);
+                    tiles.push_back(tile);
+                    list += 16u;
+                }
+                else
+                    return tiles;
+            }
+            return {};
+        }
     }
 
     namespace
@@ -216,10 +279,10 @@ namespace kz_bridge
             }
             for (uint32_t i = 0; i < now.colours; i += 2u)
                 contents = mix(contents, guest.read<uint64_t>(palette + 0x10u + i * 4u));
-            const bool isOld = known.texture.id && m_end - known.texture.start > kTextureBytes / 2u;
-            if (!known.texture.id || known.contents != contents || isOld)
+            const bool isSame = known.texture.id && known.contents == contents;
+            if (!isSame || isOld(known.texture))
             {
-                now.id = known.texture.id && known.contents == contents ? known.texture.id : m_lastId + 1u;
+                now.id = isSame ? known.texture.id : m_lastId + 1u;
                 if (!copy(guest, chunks, count, palette, now))
                 {
                     known.texture = {};
@@ -231,6 +294,49 @@ namespace kz_bridge
             }
         }
         out = known.texture;
+        return out.id != 0u;
+    }
+
+    void TextureWriter::readMovie(const Guest &guest, uint32_t upload, uint32_t number)
+    {
+        const std::vector<Tile> tiles = readUpload(guest, upload);
+        Texture now{};
+        now.bits = 32u;
+        uint64_t contents = mix(upload, number);
+        for (const Tile &tile : tiles)
+        {
+            now.width = std::max(now.width, tile.x + tile.width);
+            now.height = std::max(now.height, tile.y + tile.height);
+            for (uint32_t offset = 0; offset + 8u <= tile.width * tile.height * 4u; offset += 56u)
+                contents = mix(contents, guest.read<uint64_t>(tile.address + offset));
+        }
+        now.size = now.width * now.height * 4u;
+        if (m_movie.texture.size && m_movie.contents == contents)
+            return;
+        m_movie = {};
+        if (tiles.empty() || now.width > kMaxTextureSide || now.height > kMaxTextureSide)
+            return;
+        m_movieBytes.assign(now.size, 0u);
+        for (const Tile &tile : tiles)
+            for (uint32_t row = 0; row < tile.height; ++row)
+                if (!guest.copy(tile.address + row * tile.width * 4u, m_movieBytes.data() + ((tile.y + row) * now.width + tile.x) * 4u,
+                                tile.width * 4u))
+                    return;
+        m_movie.texture = now;
+        m_movie.contents = contents;
+    }
+
+    bool TextureWriter::describeMovie(Texture &out)
+    {
+        Texture &movie = m_movie.texture;
+        if (movie.size && (!movie.id || isOld(movie)))
+        {
+            if (!movie.id)
+                movie.id = ++m_lastId;
+            movie.start = m_end;
+            write(m_movieBytes.data(), movie.size);
+        }
+        out = movie;
         return out.id != 0u;
     }
 
@@ -270,6 +376,8 @@ namespace kz_bridge
     {
         textures.nextFrame();
         m_isNew = true;
+        m_isText = false;
+        m_player = 0;
     }
 
     void ShapeReader::material(uint32_t address, uint32_t mask, uint32_t references)
@@ -317,15 +425,16 @@ namespace kz_bridge
         guest.copy(state + 0x3Cu, layer.fadeDistances, sizeof(layer.fadeDistances));
         const uint32_t transform = guest.word(state + 0x5Cu);
         layer.hasTransform = transform && guest.copy(transform, layer.transform, sizeof(layer.transform));
-        // Only the picture behind a dialog is made by the GS itself, so it has no pixels in the game's memory.
-        const uint32_t pieces = hasTexture && texture ? guest.word(texture + 0x28u) : 0u;
-        if (pieces && guest.word(texture + 0x20u) && !guest.word(pieces) && guest.read<uint16_t>(texture + 0x80u))
-        {
-            layer.texture = kCaptured;
-            return layer;
-        }
         Texture picture;
-        if (!hasTexture || !textures.describe(guest, texture, palette, picture))
+        if (hasTexture && isOnlyInGs(guest, texture))
+        {
+            if (texture != kThirdBuffer || !textures.describeMovie(picture))
+            {
+                layer.texture = kCaptured;
+                return layer;
+            }
+        }
+        else if (!hasTexture || !textures.describe(guest, texture, palette, picture))
             return layer;
         // The last ones are the likeliest.
         for (uint32_t i = frame.textureCount; i-- > 0u;)
@@ -352,7 +461,7 @@ namespace kz_bridge
             return nullptr;
         }
         Effect &effect = frame.effects[frame.effectCount++];
-        effect = {kind, frame.shapeCount, frame.drawCount, strength, {}};
+        effect = {kind, frame.shapeCount, frame.drawCount, strength, 0u, {}};
         return &effect;
     }
 
@@ -364,6 +473,22 @@ namespace kz_bridge
         Effect *effect = addEffect(frame, GradeEffect, 1.0f);
         if (effect && !copyPalette(guest, guest.word(settings + 0x50u), effect->palette))
             makeGrade(values, colours, effect->palette);
+    }
+
+    // The dialogs of the menus and the credits have a blurred picture behind them: it is made smaller and blurred in the
+    // third buffer, and then mixed into the sharp one.
+    void ShapeReader::copyPicture(const Guest &guest, Snapshot &frame, uint32_t copy)
+    {
+        const bool fromThird = guest.word(copy + 0x4u) == kThirdBuffer, toThird = guest.word(copy + 0x8u) == kThirdBuffer;
+        if (!fromThird)
+            m_blurs = 0;
+        else if (!toThird && m_blurs && guest.word(copy + 0x40u) == 5u)
+        {
+            const float strength = guest.read<uint8_t>(copy + 0x4Bu) / 255.0f;
+            Effect *effect = strength > 0.0f ? addEffect(frame, BlurEffect, strength) : nullptr;
+            if (effect)
+                effect->steps = m_blurs;
+        }
     }
 
     void ShapeReader::glow(const Guest &guest, Snapshot &frame, uint32_t palette, bool isHeat)
@@ -492,8 +617,10 @@ namespace kz_bridge
         {
             const uint32_t state = kContext + 0x20Cu, texture = guest.word(state + 0x18u);
             const bool hasTexture = guest.read<uint8_t>(state + 0x28u) != 0u;
+            if (hasTexture && texture == kThirdBuffer && !readMovie(guest))
+                return;
             m_layers.push_back(readLayer(guest, frame, state, texture, texture ? guest.word(texture + 0x10u) : 0u, hasTexture));
-            if (m_layers.back().texture == kCaptured)
+            if (hasTexture && isOnlyInGs(guest, texture))
             {
                 // The picture does not fill its texture. Here, it goes from 0 to 1.
                 const float width = static_cast<float>(guest.word(texture + 0xA0u)), height = static_cast<float>(guest.word(texture + 0xA4u));
@@ -547,35 +674,60 @@ namespace kz_bridge
         shape->vertexCount = frame.vertexCount - shape->firstVertex;
     }
 
+    void ShapeReader::movie(const Guest &guest, uint32_t player)
+    {
+        m_player = player;
+        m_playerStart = guest.word(kCommandBuffer);
+    }
+
+    bool ShapeReader::readMovie(const Guest &guest)
+    {
+        if (const uint32_t player = std::exchange(m_player, 0u))
+        {
+            const uint32_t end = guest.word(kCommandBuffer), upload = guest.word(player + 0x194u), number = guest.word(player + 0x28u + 0x54u);
+            uint32_t call = (m_playerStart + 0xFu) & ~0xFu;
+            const auto isCall = [&] { return guest.word(call) == 0x50000000u && guest.word(call + 4u) == upload; };
+            while (call < end && end - call < 0x10000u && !isCall())
+                call += 0x10u;
+            if (upload && call < end && isCall())
+                textures.readMovie(guest, upload, number);
+            else if (!number)
+                textures.forgetMovie();
+        }
+        return textures.hasMovie();
+    }
+
     void ShapeReader::beginText()
     {
         m_text.clear();
         m_isText = true;
     }
 
-    void ShapeReader::textTexture(const Guest &guest, uint32_t references)
+    void ShapeReader::textTexture(const Guest &guest, Snapshot &frame, uint32_t references)
     {
-        if (m_isText)
-            m_text.push_back({guest.word(kCommandBuffer), guest.word(references), guest.word(references + 4u)});
+        if (!m_isText)
+            return;
+        Layer layer = readLayer(guest, frame, kContext + 0x20Cu, guest.word(references), guest.word(references + 4u), true);
+        // The colours come with the text, and nothing else has a say in them.
+        layer.lighting = layer.alphaSource = 1u;
+        layer.alpha = 255u;
+        layer.fade = layer.coordinates = layer.hasTransform = 0u;
+        layer.ignoresFog = 1u;
+        m_text.push_back({guest.word(kCommandBuffer), layer});
     }
 
     void ShapeReader::endText(const Guest &guest, Snapshot &frame)
     {
-        m_isText = false;
+        if (!std::exchange(m_isText, false))
+            return;
         const uint32_t end = guest.word(kCommandBuffer);
         for (size_t i = 0; i < m_text.size(); ++i)
         {
             const TextPart &part = m_text[i];
             const uint32_t stop = i + 1u < m_text.size() ? m_text[i + 1u].packets : end;
-            Layer layer = readLayer(guest, frame, kContext + 0x20Cu, part.texture, part.palette, true);
-            if (layer.texture == kNone || stop < part.packets || stop - part.packets > 0x40000u)
+            if (part.layer.texture >= frame.textureCount || stop < part.packets || stop - part.packets > 0x40000u)
                 continue;
-            // The colours come with the text, and nothing else has a say in them.
-            layer.lighting = layer.alphaSource = 1u;
-            layer.alpha = 255u;
-            layer.fade = layer.coordinates = layer.hasTransform = 0u;
-            layer.ignoresFog = 1u;
-            const Texture &texture = frame.textures[layer.texture];
+            const Texture &texture = frame.textures[part.layer.texture];
             for (uint32_t packet = (part.packets + 0xFu) & ~0xFu; packet + 0x50u <= stop; packet += 0x10u)
             {
                 // Three registers (PRIM: textured sprites; the colour; the scissor), then pairs of UV and position.
@@ -583,7 +735,7 @@ namespace kz_bridge
                 guest.copy(packet, head, sizeof(head));
                 guest.copy(packet + 0x40u, tag, sizeof(tag));
                 if (head[0] == 0x1000000000000003ull && head[1] == 0xEull && head[2] == 0x15Eull && tag[1] == 0x43ull)
-                    addText(guest, frame, packet, layer, texture);
+                    addText(guest, frame, packet, part.layer, texture);
             }
         }
         m_text.clear();
@@ -618,6 +770,46 @@ namespace kz_bridge
             for (const Vertex &corner : {vertex(0, 0), vertex(0, 1), vertex(1, 0), vertex(1, 0), vertex(0, 1), vertex(1, 1)})
                 frame.vertices[frame.vertexCount++] = corner;
         }
+        shape->vertexCount = frame.vertexCount - shape->firstVertex;
+    }
+
+    void ShapeReader::progressBar(const Guest &guest, Snapshot &frame)
+    {
+        // Of 298 pixels, in steps of 1/256.
+        const int64_t target = guest.read<int32_t>(kProgress), shown = guest.read<int32_t>(kProgress + 4u);
+        const auto length = static_cast<int32_t>(std::clamp<int64_t>((shown * 63 + target) / 64, 0, 298 * 256));
+        // Its place depends on the shape of the picture and on the video mode.
+        const uint32_t settings = guest.word(kSettingsPtr);
+        const uint32_t kind = (guest.word(settings + 0x30u) == 1u ? 2u : 0u) + (guest.word(settings + 0x34u) == 1u ? 1u : 0u);
+        const float top = guest.read<int16_t>(kProgressTops + kind * 2u), height = guest.read<int8_t>(kProgressHeights + kind);
+        const auto colour = guest.read<std::array<uint8_t, 4>>(kProgressColour); // blue, green, red
+
+        m_layers.assign(1u, readLayer(guest, frame, kDefaultMaterial, 0u, 0u, false));
+        m_layers[0].operation = 0;
+        Shape *shape = addShape(frame, ScreenShape, ColouredShape, m_layers, kAnywhere, 12u);
+        if (!shape)
+            return;
+        const Screen screen(guest);
+        const auto addPart = [&](float left, float right, int32_t brightness)
+        {
+            const auto vertex = [&](float x, float y)
+            {
+                Vertex out{};
+                out.position[0] = screen.x(x);
+                out.position[1] = screen.y(y);
+                for (uint32_t i = 0; i < 3; ++i)
+                    out.colour[i] = static_cast<uint8_t>(colour[2u - i] * brightness >> 8);
+                out.colour[3] = 128;
+                return out;
+            };
+            const Vertex corners[4] = {vertex(left, top), vertex(left, top + height), vertex(right, top), vertex(right, top + height)};
+            for (const uint32_t corner : {0u, 1u, 2u, 2u, 1u, 3u})
+                frame.vertices[frame.vertexCount++] = corners[corner];
+        };
+        // The last pixel is as bright as the part of it that is covered.
+        const float left = 107.0f, right = left + static_cast<float>(length >> 8);
+        addPart(left, right, 256);
+        addPart(right, right + 1.0f, length & 0xFF);
         shape->vertexCount = frame.vertexCount - shape->firstVertex;
     }
 
@@ -724,7 +916,7 @@ namespace kz_bridge
         check(vertices[3].colour[3] == 2u && vertices[4].colour[3] == 1u && vertices[5].colour[3] == 3u, "the second triangle turns the same way");
         check(vertices[2].uv[0] == 1.0f && vertices[2].uv[1] == 0.5f && vertices[2].colour[2] == 3u, "colours and coordinates");
         check(frame->layers[0].operation == 5u && frame->layers[0].alpha == 200u && frame->layers[0].texture == 0u, "layer");
-        const Texture &first = frame->textures[0];
+        const Texture first = frame->textures[0];
         check(first.bits == 32u && first.width == 16u && first.height == 8u && first.size == 512u && first.colours == 0u && first.start == 0u &&
                   ring->end.load() == 512u && std::memcmp(ring->bytes, ram.data() + pixels, 512u) == 0,
               "texture without a palette");
@@ -783,7 +975,7 @@ namespace kz_bridge
         put(kCommandBuffer, text);
         reader.beginText();
         put(references, std::array<uint32_t, 2>{small, palette});
-        reader.textTexture(guest, references);
+        reader.textTexture(guest, *frame, references);
         put(text + 0x10u, std::array<uint64_t, 4>{0x1000000000000003ull, 0xEull, 0x15Eull, 0ull});
         put(text + 0x30u, std::array<uint8_t, 4>{10, 20, 30, 63});
         put(text + 0x40u, std::array<uint16_t, 4>{0, 255, 0, 111});
@@ -799,6 +991,8 @@ namespace kz_bridge
         check(frame->vertices[before].position[0] == 0.0f && end.position[0] == 1.0f && end.position[1] == 1.0f && end.uv[0] == 0.5f &&
                   end.uv[1] == 1.0f && end.colour[1] == 20u && end.colour[3] == 126u && frame->layers[letter.firstLayer].texture == 1u,
               "letters");
+        reader.endText(guest, *frame);
+        check(frame->vertexCount == before + 6u, "text is read once");
 
         // Effects: the brightest colour of the grade is nearly the highlights' one, with more contrast.
         constexpr uint32_t grade = 0x00270000u;
@@ -834,6 +1028,111 @@ namespace kz_bridge
         const Vertex &lowest = frame->vertices[background.firstVertex + 1u];
         check(frame->layers[background.firstLayer].texture == kCaptured && lowest.uv[0] == 1.0f && lowest.uv[1] == 0.5f, "captured picture");
         put(pieces, data);
+
+        // A movie of 32x4 pixels, which are sent in two columns.
+        constexpr uint32_t player = 0x00280000u, upload = 0x00281000u, columns = 0x00290000u, buffer = 0x00282000u;
+        constexpr uint32_t movieState = player + 0x28u;
+        put(kThirdBuffer + 0x20u, 1u);
+        put(kThirdBuffer + 0x28u, pieces + 0x20u); // which has no address
+        put(kThirdBuffer + 0x80u, std::array<uint32_t, 2>{64, 8});
+        put(kThirdBuffer + 0xA0u, std::array<uint32_t, 2>{32, 4});
+        put(player + 0x194u, upload);
+        uint32_t list = upload;
+        const auto send = [&](std::array<uint32_t, 4> words)
+        {
+            put(list, words);
+            list += 0x10u;
+        };
+        send({0x10000001u, 0u, 0u, 0u});
+        send({16u, 4u, 0x52u, 0u}); // the size of a column
+        for (uint32_t column = 0; column < 2u; ++column)
+        {
+            send({0x10000001u, 0u, 0u, 0u});
+            send({0u, column * 16u, 0x51u, 0u}); // its place
+            send({0x30000010u, columns + column * 0x100u, 0u, 0u});
+            for (uint32_t i = 0; i < 64u; ++i)
+                put(columns + column * 0x100u + i * 4u, column * 1000u + i);
+        }
+        send({0x60000000u, 0u, 0u, 0u});
+        put(kLayerState + 0x18u, kThirdBuffer);
+        // A frame with the movie. The player adds the call of the list to it, or nothing if there is no new picture.
+        const auto play = [&](uint32_t number, bool isNew)
+        {
+            reader.clear();
+            frame->shapeCount = frame->layerCount = frame->textureCount = frame->vertexCount = frame->effectCount = 0u;
+            put(movieState + 0x54u, number);
+            put(kCommandBuffer, buffer + 4u);
+            put(buffer + 0x20u, std::array<uint32_t, 2>{isNew ? 0x50000000u : 0u, upload});
+            reader.movie(guest, player);
+            put(kCommandBuffer, buffer + 0x40u);
+            draw(4u, 0xE4u, 0u, 3u);
+        };
+        play(0u, false);
+        check(frame->shapeCount == 0u, "a movie without a picture");
+        const uint64_t movieStart = ring->end.load();
+        play(1u, true);
+        const Texture movie = frame->textures[0];
+        check(frame->shapeCount == 1u && frame->layers[0].texture == 0u && movie.start == movieStart && movie.width == 32u && movie.height == 4u &&
+                  movie.bits == 32u && movie.size == 512u && ring->end.load() == movieStart + 512u,
+              "picture of a movie");
+        const auto pixel = [&](uint32_t x, uint32_t y)
+        {
+            uint32_t value;
+            std::memcpy(&value, ring->bytes + movieStart + (y * 32u + x) * 4u, 4u);
+            return value;
+        };
+        check(pixel(15, 0) == 15u && pixel(16, 0) == 1000u && pixel(1, 1) == 17u && pixel(31, 3) == 1063u, "its columns are put together");
+        check(frame->vertices[1].uv[0] == 2.0f && frame->vertices[1].uv[1] == 0.5f, "it fills its texture");
+        put(columns, 77u);
+        play(1u, false);
+        check(frame->shapeCount == 1u && frame->textures[0].id == movie.id && ring->end.load() == movieStart + 512u, "the last picture stays");
+        play(2u, true);
+        check(frame->textures[0].id != movie.id && ring->end.load() == movieStart + 1024u, "the next picture");
+        play(0u, false);
+        check(frame->shapeCount == 0u, "the next movie does not begin with the last one's picture");
+        put(kLayerState + 0x18u, texture);
+
+        // What is behind a dialog: the picture is made smaller, blurred twice, and mixed in.
+        constexpr uint32_t copy = 0x00283000u, screen = 0x00284000u;
+        const auto copyTo = [&](uint32_t from, uint32_t to, uint32_t kind, uint32_t colour)
+        {
+            put(copy + 0x4u, std::array<uint32_t, 2>{from, to});
+            put(copy + 0x40u, std::array<uint32_t, 3>{kind, 0u, colour});
+            reader.copyPicture(guest, *frame, copy);
+        };
+        reader.blurPicture();
+        copyTo(screen, kThirdBuffer, 0u, 0xFFFFFFFFu);
+        copyTo(kThirdBuffer, kThirdBuffer, 0u, 0xFFFFFFFFu);
+        reader.blurPicture();
+        reader.blurPicture();
+        copyTo(kThirdBuffer, screen, 5u, 0x00FFFFFFu);
+        check(frame->effectCount == 0u, "a blur that cannot be seen");
+        copyTo(kThirdBuffer, screen, 5u, 0x33FFFFFFu);
+        check(frame->effectCount == 1u && frame->effects[0].kind == BlurEffect && frame->effects[0].steps == 2u && isNear(frame->effects[0].strength, 0.2f),
+              "blurred picture");
+        copyTo(screen, kThirdBuffer, 0u, 0xFFFFFFFFu);
+        copyTo(kThirdBuffer, screen, 5u, 0xFFFFFFFFu);
+        check(frame->effectCount == 1u, "a copy that is not blurred");
+
+        // The bar of the loading screen shows 10 pixels, and 64 times half a pixel are missing. Now it shows half a pixel more.
+        constexpr uint32_t settings = 0x00285000u;
+        put(kSettingsPtr, settings);
+        put(settings + 0x30u, std::array<uint32_t, 2>{0u, 1u});
+        put(kProgressTops + 2u, int16_t{224});
+        put(kProgressHeights + 1u, int8_t{112});
+        put(kProgress, std::array<int32_t, 2>{10 * 256 + 64 * 128, 10 * 256});
+        put(kProgressColour, std::array<uint8_t, 4>{10, 100, 200, 255});
+        const uint32_t shapesOfScreen = frame->shapeCount, verticesOfScreen = frame->vertexCount;
+        reader.progressBar(guest, *frame);
+        const Shape &bar = frame->shapes[shapesOfScreen];
+        const Vertex *ends = frame->vertices + bar.firstVertex;
+        check(frame->shapeCount == shapesOfScreen + 1u && bar.vertexCount == 12u && frame->vertexCount == verticesOfScreen + 12u && bar.pass == ScreenShape &&
+                  frame->layers[bar.firstLayer].texture == kNone,
+              "progress bar");
+        check(isNear(ends[0].position[0], 107 / 256.0f - 1.0f) && ends[0].position[1] == 0.0f && isNear(ends[5].position[0], 117 / 256.0f - 1.0f) &&
+                  ends[5].position[1] == -0.5f && ends[0].colour[0] == 200u && ends[0].colour[2] == 10u,
+              "length of the progress bar");
+        check(isNear(ends[11].position[0] - ends[6].position[0], 1 / 256.0f) && ends[6].colour[1] == 50u, "its last pixel");
 
         // The same textures in the next frame are not written again, unless they change or are about to be overwritten.
         const uint64_t written = ring->end.load();

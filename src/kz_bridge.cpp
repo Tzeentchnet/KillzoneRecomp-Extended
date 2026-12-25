@@ -45,6 +45,9 @@
 //     0x163F60 room for vertices (a2 how many)
 //     0x164C90 they are complete (a1 how many)
 //     0x167718 text, which goes to the GS as it is; it calls 0x15A5E8 for each of its textures (a0 texture, palette)
+//   Pictures: 0x16A0A8 copies one (a0 how), 0x15F4D8 blurs one.
+//   Movie player 0x2DF080 (a0 the player), which decodes the next picture and adds it to the frame.
+//   While a level loads, 0x1B4768 is called in each vertical blank. It draws the progress bar into the last frame.
 //   A frame, also one of a menu or a movie, ends with 0x150190. *0x55A6B0 is the command buffer it was built in. The kick
 //   sends the one that *0x55A6B4 does not say.
 namespace
@@ -69,6 +72,10 @@ namespace
     constexpr uint32_t kGrade = 0x00167050u;
     constexpr uint32_t kGlow = 0x0015E028u; // the part that heat vision uses too
     constexpr uint32_t kCapture = 0x001AB328u;
+    constexpr uint32_t kMovie = 0x002DF080u;
+    constexpr uint32_t kCopyPicture = 0x0016A0A8u;
+    constexpr uint32_t kBlurPicture = 0x0015F4D8u;
+    constexpr uint32_t kLoading = 0x001B4768u;
     constexpr uint32_t kBuiltBufferIndex = 0x0055A6B0u;
 
     // The game's hash of a pointer.
@@ -174,6 +181,7 @@ namespace
 
         void draw(const Guest &guest, MeshKind kind, uint32_t resource, uint32_t entry)
         {
+            finishText(guest);
             Snapshot &frame = *m_building;
             if (m_views != 1 && !hasModels(guest))
                 return;
@@ -204,24 +212,50 @@ namespace
             m_shapes.end(guest, *m_building, vertices, m_views == 1 || hasModels(guest), m_isWeapon);
         }
 
-        void text(const Guest &guest) { m_shapes.endText(guest, *m_building); }
+        // The game can do something else in the middle of a text, and then nobody notices its end. So whatever comes next also
+        // ends a text.
+        void finishText(const Guest &guest) { m_shapes.endText(guest, *m_building); }
+
+        void beginText(const Guest &guest)
+        {
+            finishText(guest);
+            m_shapes.beginText();
+        }
+
+        void textTexture(const Guest &guest, uint32_t references) { m_shapes.textTexture(guest, *m_building, references); }
+
+        void beginVertices(const Guest &guest, uint32_t type, uint32_t contents, uint32_t references)
+        {
+            finishText(guest);
+            m_shapes.begin(type, contents, references);
+        }
 
         void grade(const Guest &guest, uint32_t settings)
         {
+            finishText(guest);
             if (m_views <= 1)
                 m_shapes.grade(guest, *m_building, settings);
         }
 
         void glow(const Guest &guest, uint32_t palette, bool isHeat)
         {
+            finishText(guest);
             if (m_views <= 1)
                 m_shapes.glow(guest, *m_building, palette, isHeat);
         }
 
-        void effect(EffectKind kind, float strength)
+        void effect(const Guest &guest, EffectKind kind, float strength)
         {
+            finishText(guest);
             if (m_views <= 1 && strength > 0.0f)
                 m_shapes.effect(*m_building, kind, strength);
+        }
+
+        void copyPicture(const Guest &guest, uint32_t copy)
+        {
+            finishText(guest);
+            if (m_views <= 1)
+                m_shapes.copyPicture(guest, *m_building, copy);
         }
 
         // The game builds a frame in which it only keeps the picture of the last one.
@@ -241,6 +275,7 @@ namespace
                 clear();
                 return;
             }
+            finishText(guest);
             frame.captures = m_captures;
             if (m_views > 1)
                 frame.flags |= SplitScreen;
@@ -261,13 +296,36 @@ namespace
             frame.builtAt = now;
             std::swap(m_building, m_complete[buffer & 1u]);
             m_valid[buffer & 1u] = true;
+            if (m_sent == m_building.get())
+                m_sent = nullptr;
             clear();
         }
 
         // The frame that is being sent with command buffer `buffer`, or null if it was sent before.
         Snapshot *take(uint32_t buffer)
         {
-            return std::exchange(m_valid[buffer & 1u], false) ? m_complete[buffer & 1u].get() : nullptr;
+            if (!std::exchange(m_valid[buffer & 1u], false))
+                return nullptr;
+            m_sent = m_complete[buffer & 1u].get();
+            m_sentShapes = m_sent->shapeCount;
+            m_sentLayers = m_sent->layerCount;
+            m_sentVertices = m_sent->vertexCount;
+            return m_sent;
+        }
+
+        // The last frame again, with the progress bar of a level that loads. Null if the game already uses its memory again.
+        Snapshot *loading(const Guest &guest, uint64_t now)
+        {
+            if (!m_sent)
+                return nullptr;
+            // Without the bar of the last time.
+            m_sent->shapeCount = m_sentShapes;
+            m_sent->layerCount = m_sentLayers;
+            m_sent->vertexCount = m_sentVertices;
+            m_shapes.progressBar(guest, *m_sent);
+            m_sent->vsync = guest.word(kzAddrs().vsyncCounter);
+            m_sent->builtAt = now;
+            return m_sent;
         }
 
     private:
@@ -321,6 +379,10 @@ namespace
         std::unique_ptr<Snapshot> m_building;
         std::unique_ptr<Snapshot> m_complete[2]; // by command buffer
         bool m_valid[2] = {false, false};
+        Snapshot *m_sent = nullptr; // the last one, and what was in it
+        uint32_t m_sentShapes = 0;
+        uint32_t m_sentLayers = 0;
+        uint32_t m_sentVertices = 0;
         uint32_t m_views = 0;
         uint32_t m_camera = 0;
         uint32_t m_weaponView = 0;
@@ -457,7 +519,8 @@ namespace
                                    g_origSkinnedFaded = nullptr, g_origMaterial = nullptr, g_origBegin = nullptr, g_origReserve = nullptr,
                                    g_origEnd = nullptr, g_origUseTextures = nullptr, g_origText = nullptr, g_origEndScene = nullptr,
                                    g_origKick = nullptr, g_origGrade = nullptr, g_origGlow = nullptr, g_origFrameBlend = nullptr,
-                                   g_origLensBlur = nullptr, g_origCapture = nullptr;
+                                   g_origLensBlur = nullptr, g_origCapture = nullptr, g_origMovie = nullptr, g_origCopyPicture = nullptr,
+                                   g_origBlurPicture = nullptr, g_origLoading = nullptr;
 
     // Almost every hook reads on entry only: the guest can yield inside the originals (kz_guest_call.h).
     void world(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
@@ -538,7 +601,7 @@ namespace
     void beginVertices(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kBeginVertices)
-            g_recorder->shapes().begin(getRegU32(ctx, 5), getRegU32(ctx, 6), getRegU32(ctx, 10));
+            g_recorder->beginVertices(Guest(rdram), getRegU32(ctx, 5), getRegU32(ctx, 6), getRegU32(ctx, 10));
         g_origBegin(rdram, ctx, rt);
     }
 
@@ -559,7 +622,7 @@ namespace
     void useTextures(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kUseTextures)
-            g_recorder->shapes().textTexture(Guest(rdram), getRegU32(ctx, 4));
+            g_recorder->textTexture(Guest(rdram), getRegU32(ctx, 4));
         g_origUseTextures(rdram, ctx, rt);
     }
 
@@ -568,14 +631,10 @@ namespace
         const bool isStart = ctx->pc == kzAddrs().text;
         const uint32_t ra = getRegU32(ctx, 31);
         if (isStart)
-            g_recorder->shapes().beginText();
+            g_recorder->beginText(Guest(rdram));
         g_origText(rdram, ctx, rt);
-        if (!isStart)
-            return;
-        if (kzFinishGuestCall(rdram, ctx, rt, kzAddrs().text, ra))
-            g_recorder->text(Guest(rdram));
-        else
-            g_recorder->shapes().cancelText();
+        if (isStart && kzFinishGuestCall(rdram, ctx, rt, kzAddrs().text, ra))
+            g_recorder->finishText(Guest(rdram));
     }
 
     void grade(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
@@ -596,14 +655,14 @@ namespace
     void frameBlend(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kzAddrs().frameBlend)
-            g_recorder->effect(FrameBlendEffect, ctx->f[12]);
+            g_recorder->effect(Guest(rdram), FrameBlendEffect, ctx->f[12]);
         g_origFrameBlend(rdram, ctx, rt);
     }
 
     void lensBlur(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kzAddrs().lensBlur && Guest(rdram).word(getRegU32(ctx, 4) + 0x140u))
-            g_recorder->effect(LensBlurEffect, 1.0f);
+            g_recorder->effect(Guest(rdram), LensBlurEffect, 1.0f);
         g_origLensBlur(rdram, ctx, rt);
     }
 
@@ -612,6 +671,27 @@ namespace
         if (ctx->pc == kCapture)
             g_recorder->capture();
         g_origCapture(rdram, ctx, rt);
+    }
+
+    void copyPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kCopyPicture)
+            g_recorder->copyPicture(Guest(rdram), getRegU32(ctx, 4));
+        g_origCopyPicture(rdram, ctx, rt);
+    }
+
+    void blurPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kBlurPicture)
+            g_recorder->shapes().blurPicture();
+        g_origBlurPicture(rdram, ctx, rt);
+    }
+
+    void movie(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kMovie)
+            g_recorder->shapes().movie(Guest(rdram), getRegU32(ctx, 4));
+        g_origMovie(rdram, ctx, rt);
     }
 
     // The game builds one frame while the previous one is sent, so a frame is kept under its command buffer until the kick.
@@ -628,6 +708,14 @@ namespace
             if (Snapshot *frame = g_recorder->take(Guest(rdram).word(kzAddrs().bufferIndex) ^ 1u))
                 g_channel.send(*frame);
         g_origKick(rdram, ctx, rt);
+    }
+
+    void loading(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kLoading)
+            if (Snapshot *frame = g_recorder->loading(Guest(rdram), nowNs()))
+                g_channel.send(*frame);
+        g_origLoading(rdram, ctx, rt);
     }
 
     bool hook(PS2Runtime &rt, uint32_t address, PS2Runtime::RecompiledFunction fn, PS2Runtime::RecompiledFunction &orig)
@@ -669,6 +757,9 @@ void kzBridgeInstall(PS2Runtime &runtime)
                     hook(runtime, kGrade, &grade, g_origGrade) && hook(runtime, kGlow, &glow, g_origGlow) &&
                     hook(runtime, a.frameBlend, &frameBlend, g_origFrameBlend) &&
                     hook(runtime, a.lensBlur, &lensBlur, g_origLensBlur) && hook(runtime, kCapture, &capture, g_origCapture) &&
+                    hook(runtime, kMovie, &movie, g_origMovie) &&
+                    hook(runtime, kCopyPicture, &copyPicture, g_origCopyPicture) &&
+                    hook(runtime, kBlurPicture, &blurPicture, g_origBlurPicture) && hook(runtime, kLoading, &loading, g_origLoading) &&
                     hook(runtime, kEndScene, &endScene, g_origEndScene) && hook(runtime, a.kick, &kick, g_origKick);
     std::printf("[kz] bridge: %s \"%s\"\n", ok ? "publishing as" : "FAILED to install the hooks for", name.c_str());
 }

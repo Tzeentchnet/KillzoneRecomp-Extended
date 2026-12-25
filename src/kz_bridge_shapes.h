@@ -26,6 +26,14 @@ namespace kz_bridge
         // could be shown.
         bool describe(const Guest &guest, uint32_t texture, uint32_t palette, Texture &out);
 
+        // The display list at `upload` sends picture `number` of a movie to the GS, which has it from now on.
+        void readMovie(const Guest &guest, uint32_t upload, uint32_t number);
+        // A new movie has no picture yet.
+        void forgetMovie() { m_movie = {}; }
+        bool hasMovie() const { return m_movie.texture.size != 0u; }
+        // The last picture. Returns false if there is none.
+        bool describeMovie(Texture &out);
+
     private:
         struct Known
         {
@@ -34,12 +42,15 @@ namespace kz_bridge
             uint64_t checked = 0;  // the frame when they were last looked at
         };
 
+        bool isOld(const Texture &texture) const { return m_end - texture.start > kTextureBytes / 2u; }
         bool copy(const Guest &guest, uint32_t chunks, uint32_t count, uint32_t palette, Texture &out);
         void write(const uint8_t *bytes, uint32_t size);
 
         TextureRing *m_ring = nullptr;
         std::unordered_map<uint64_t, Known> m_known; // by the addresses of texture and palette
         std::vector<uint8_t> m_bytes;
+        Known m_movie; // no ID: not in the ring yet
+        std::vector<uint8_t> m_movieBytes;
         uint64_t m_end = 0;
         uint64_t m_frame = 1;
         uint32_t m_lastId = 0;
@@ -74,22 +85,33 @@ namespace kz_bridge
         // The glow pass, whose colours are in `palette`. It is also used for heat vision.
         void glow(const Guest &guest, Snapshot &frame, uint32_t palette, bool isHeat);
         void effect(Snapshot &frame, uint32_t kind, float strength) { addEffect(frame, kind, strength); }
+        // The game copies a picture to another one, as `copy` says...
+        void copyPicture(const Guest &guest, Snapshot &frame, uint32_t copy);
+        // ...or blurs one while it does so.
+        void blurPicture() { ++m_blurs; }
 
         // Text goes to the GS as it is.
         void beginText();
-        void textTexture(const Guest &guest, uint32_t references);
-        // When the game's function is done.
+        void textTexture(const Guest &guest, Snapshot &frame, uint32_t references);
+        // When the game's function is done. If nobody has seen that, because the game did something else in the middle of it,
+        // this has to be called before anything else is drawn.
         void endText(const Guest &guest, Snapshot &frame);
-        void cancelText() { m_isText = false; }
+
+        // The game's movie player works on a frame. If there is a new picture, the frame will send it to the GS.
+        void movie(const Guest &guest, uint32_t player);
+
+        // Adds the progress bar of the loading screen to a frame, one step further than the game has it.
+        void progressBar(const Guest &guest, Snapshot &frame);
 
     private:
         struct TextPart
         {
-            uint32_t packets; // what follows from here in the command buffer uses this texture
-            uint32_t texture;
-            uint32_t palette;
+            uint32_t packets; // what follows from here in the command buffer uses this layer
+            Layer layer;
         };
 
+        // Looks for the picture that the frame has sent to the GS. Returns false if there is none, also not from before.
+        bool readMovie(const Guest &guest);
         Layer readLayer(const Guest &guest, Snapshot &frame, uint32_t state, uint32_t texture, uint32_t palette, bool hasTexture);
         // Null if there is no room.
         static Effect *addEffect(Snapshot &frame, uint32_t kind, float strength);
@@ -106,6 +128,9 @@ namespace kz_bridge
         bool m_usesMaterial = false;
         bool m_isNew = false; // nothing was drawn yet since `begin`
         uint32_t m_reserved = 0;
+        uint32_t m_player = 0;      // has worked on this frame,
+        uint32_t m_playerStart = 0; // and what it added begins here in the command buffer
+        uint32_t m_blurs = 0; // since the last copy of the whole picture
         std::vector<TextPart> m_text;
         bool m_isText = false;
         std::vector<Layer> m_layers;

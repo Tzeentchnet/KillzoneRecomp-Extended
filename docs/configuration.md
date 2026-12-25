@@ -253,6 +253,7 @@ a diagnostic convenience rather than a release-qualification path.
 - the open stream files, which hold the meshes, and the meshes that were drawn
 - everything that is drawn without a mesh, as triangles with their materials and textures: the HUD, menus, text, particles,
   decals and faces that talk
+- movies and the loading screen, in the same way
 - what happens to the whole picture, such as the colour grade and heat vision. Effects that are switched off in the settings are
   not in it
 

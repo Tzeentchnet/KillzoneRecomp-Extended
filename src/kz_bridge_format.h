@@ -18,7 +18,7 @@
 namespace kz_bridge
 {
     inline constexpr uint32_t kMagic = 0x52425A4Bu; // "KZBR"
-    inline constexpr uint32_t kVersion = 4;
+    inline constexpr uint32_t kVersion = 5;
     inline constexpr uint32_t kSlots = 3;
     inline constexpr uint32_t kMaxFiles = 128;
     inline constexpr uint32_t kFileNameSize = 96;
@@ -301,6 +301,7 @@ namespace kz_bridge
         HeatEffect = 2,  // like GlowEffect, but with the brightness that the picture had before the last GradeEffect
         FrameBlendEffect = 3, // `strength` of the previous picture is mixed in
         LensBlurEffect = 4,   // the picture is blurred, as if through a wet lens
+        BlurEffect = 5,       // a blurred copy of the picture, four times smaller in both directions, covers `strength` of it
     };
 
     // Something that changes everything that was drawn before it.
@@ -310,6 +311,7 @@ namespace kz_bridge
         uint32_t shapesBefore; // how many of Snapshot::shapes the game drew before it
         uint32_t drawsBefore;
         float strength;
+        uint32_t steps; // of a BlurEffect: how often each pixel of the copy is mixed with its neighbours
         uint8_t palette[256][4]; // red, green, blue, alpha
     };
 
@@ -362,7 +364,7 @@ namespace kz_bridge
     static_assert(sizeof(Camera) == 68 && sizeof(Fog) == 24 && sizeof(Weapon) == 8);
     static_assert(sizeof(Mesh) == 96 && sizeof(Bone) == 48 && sizeof(Object) == 20 && sizeof(Light) == 28);
     static_assert(sizeof(Shape) == 44 && sizeof(Vertex) == 40 && sizeof(Layer) == 64 && sizeof(Texture) == 32 &&
-                  sizeof(Effect) == 1040);
+                  sizeof(Effect) == 1044);
     static_assert(offsetof(Snapshot, camera) == 56 && offsetof(Snapshot, fog) == 124 && offsetof(Snapshot, weapon) == 148);
     static_assert(offsetof(Snapshot, fileCount) == 156 && offsetof(Snapshot, files) == 208);
     static_assert(offsetof(Snapshot, draws) == 208 + kMaxFiles * kFileNameSize);
