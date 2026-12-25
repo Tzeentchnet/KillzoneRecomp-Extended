@@ -3,7 +3,9 @@
 #include "kz_bridge_format.h"
 #include "kz_bridge_guest.h"
 #include "kz_bridge_objects.h"
+#include "kz_bridge_shapes.h"
 #include "kz_gs.h"
+#include "kz_guest_call.h"
 #include "kz_hook_addresses.h"
 #include "kz_region.h"
 #include "ps2_runtime.h"
@@ -36,6 +38,14 @@
 //     0x4018A0, which can also be called on its own
 //   Resource manager *0x559170: which file every loaded resource came from (findMesh).
 //   Objects, seen or not: kz_bridge_objects.cpp.
+//   Everything without a mesh, such as particles, the HUD, menus and text (kz_bridge_shapes.cpp):
+//     0x3416D0 a material is set up (a0 material, a1 its layers in use, a2 where their textures go)
+//     0x163BF8 vertices follow (a1 what they make up, t2 the textures of a material, or 0)
+//     0x163F60 room for vertices (a2 how many)
+//     0x164C90 they are complete (a1 how many)
+//     0x167718 text, which goes to the GS as it is; it calls 0x15A5E8 for each of its textures (a0 texture, palette)
+//   A frame, also one of a menu or a movie, ends with 0x150190. *0x55A6B0 is the command buffer it was built in. The kick
+//   sends the one that *0x55A6B4 does not say.
 namespace
 {
     using namespace kz_bridge;
@@ -49,6 +59,16 @@ namespace
     constexpr uint32_t kFogOnReturn = 0x001C1C30u;
     constexpr uint32_t kFogOffReturn = 0x001C1C0Cu;
     constexpr uint32_t kRenderEntrySize = 0x80u;
+    constexpr uint32_t kMaterial = 0x003416D0u;
+    constexpr uint32_t kBeginVertices = 0x00163BF8u;
+    constexpr uint32_t kReserveVertices = 0x00163F60u;
+    constexpr uint32_t kEndVertices = 0x00164C90u;
+    constexpr uint32_t kUseTextures = 0x0015A5E8u;
+    constexpr uint32_t kEndScene = 0x00150190u;
+    constexpr uint32_t kGrade = 0x00167050u;
+    constexpr uint32_t kGlow = 0x0015E028u; // the part that heat vision uses too
+    constexpr uint32_t kCapture = 0x001AB328u;
+    constexpr uint32_t kBuiltBufferIndex = 0x0055A6B0u;
 
     // The game's hash of a pointer.
     uint32_t hashPointer(uint32_t p)
@@ -112,9 +132,6 @@ namespace
         // The game starts to draw the world from this camera. It does not in menus, and once for each player in split screen.
         void world(uint32_t camera)
         {
-            // While a level loads, frames can be built without the frame limiter in between. Only the last one counts.
-            if (m_views == 1 && camera == m_camera)
-                clear();
             if (++m_views == 1)
                 m_camera = camera;
         }
@@ -137,7 +154,9 @@ namespace
             out.farPlane = lens[1];
             out.verticalFov = lens[2];
             out.aspect = lens[3];
-            m_building->flags |= HasCamera;
+            if (m_building->flags & HasModels)
+                m_building->drawCount = m_building->boneCount = 0;
+            m_building->flags = (m_building->flags & ~HasModels) | HasCamera;
             m_weaponView = firstPersonView(guest);
         }
 
@@ -155,7 +174,7 @@ namespace
         void draw(const Guest &guest, MeshKind kind, uint32_t resource, uint32_t entry)
         {
             Snapshot &frame = *m_building;
-            if (m_views != 1) // 0: a menu, which can go on for many frames without the frame limiter
+            if (m_views != 1 && !hasModels(guest))
                 return;
             if (frame.drawCount == kMaxDraws)
             {
@@ -177,10 +196,51 @@ namespace
             }
         }
 
+        ShapeReader &shapes() { return m_shapes; }
+
+        void shape(const Guest &guest, uint32_t vertices)
+        {
+            m_shapes.end(guest, *m_building, vertices, m_views == 1 || hasModels(guest), m_isWeapon);
+        }
+
+        void text(const Guest &guest) { m_shapes.endText(guest, *m_building); }
+
+        void grade(const Guest &guest, uint32_t settings)
+        {
+            if (m_views <= 1)
+                m_shapes.grade(guest, *m_building, settings);
+        }
+
+        void glow(const Guest &guest, uint32_t palette, bool isHeat)
+        {
+            if (m_views <= 1)
+                m_shapes.glow(guest, *m_building, palette, isHeat);
+        }
+
+        void effect(EffectKind kind, float strength)
+        {
+            if (m_views <= 1 && strength > 0.0f)
+                m_shapes.effect(*m_building, kind, strength);
+        }
+
+        // The game builds a frame in which it only keeps the picture of the last one.
+        void capture()
+        {
+            ++m_captures;
+            m_isCapture = true;
+        }
+
         // The game has built the frame into command buffer `buffer`.
         void complete(const Guest &guest, uint32_t buffer, uint64_t now)
         {
             Snapshot &frame = *m_building;
+            if (m_isCapture)
+            {
+                m_valid[buffer & 1u] = false;
+                clear();
+                return;
+            }
+            frame.captures = m_captures;
             if (m_views > 1)
                 frame.flags |= SplitScreen;
             if (frame.flags & HasCamera)
@@ -210,18 +270,29 @@ namespace
         }
 
     private:
+        // Models in menus have no camera object. The world of another player in split screen does not count.
+        bool hasModels(const Guest &guest)
+        {
+            Snapshot &frame = *m_building;
+            if (m_views == 0 && !(frame.flags & HasModels) && readCamera(guest, frame.camera))
+                frame.flags |= HasModels;
+            return (frame.flags & HasModels) != 0u;
+        }
+
         // The rest is always written before it counts.
         void clear()
         {
             Snapshot &frame = *m_building;
             frame.flags = frame.dropped = 0;
             frame.fileCount = frame.drawCount = frame.objectCount = frame.partCount = frame.boneCount = frame.lightCount = 0;
+            frame.shapeCount = frame.layerCount = frame.textureCount = frame.vertexCount = frame.effectCount = 0;
             frame.camera = {};
             frame.fog = {};
             frame.weapon = {};
             m_views = 0;
             m_weaponView = 0;
-            m_isWeapon = false;
+            m_isWeapon = m_isCapture = false;
+            m_shapes.clear();
         }
 
         // The open stream files (+0x20 count, +0x28 entries {string, size}; the text starts at string +0x10). Returns the
@@ -245,6 +316,7 @@ namespace
         }
 
         ObjectReader m_objects;
+        ShapeReader m_shapes;
         std::unique_ptr<Snapshot> m_building;
         std::unique_ptr<Snapshot> m_complete[2]; // by command buffer
         bool m_valid[2] = {false, false};
@@ -252,7 +324,14 @@ namespace
         uint32_t m_camera = 0;
         uint32_t m_weaponView = 0;
         bool m_isWeapon = false;
+        bool m_isCapture = false;
+        uint32_t m_captures = 0;
     };
+
+    TextureRing &texturesIn(void *memory)
+    {
+        return *reinterpret_cast<TextureRing *>(static_cast<uint8_t *>(memory) + kTexturesOffset);
+    }
 
     void initialise(void *memory)
     {
@@ -265,12 +344,14 @@ namespace
         header.headerSize = sizeof(Header);
         header.snapshotSize = sizeof(Snapshot);
         header.slots = kSlots;
+        header.textureBytes = kTextureBytes;
 #ifdef _WIN32
         header.processId = GetCurrentProcessId();
 #endif
         auto *slots = reinterpret_cast<Snapshot *>(static_cast<uint8_t *>(memory) + sizeof(Header));
         for (uint32_t i = 0; i < kSlots; ++i)
             slots[i].lock.store(0, std::memory_order_relaxed);
+        texturesIn(memory).end.store(0, std::memory_order_relaxed);
         header.running.store(1, std::memory_order_release);
     }
 
@@ -292,6 +373,11 @@ namespace
         copy(offsetof(Snapshot, parts), frame.partCount * sizeof(Mesh));
         copy(offsetof(Snapshot, bones), frame.boneCount * sizeof(Bone));
         copy(offsetof(Snapshot, lights), frame.lightCount * sizeof(Light));
+        copy(offsetof(Snapshot, shapes), frame.shapeCount * sizeof(Shape));
+        copy(offsetof(Snapshot, layers), frame.layerCount * sizeof(Layer));
+        copy(offsetof(Snapshot, textures), frame.textureCount * sizeof(Texture));
+        copy(offsetof(Snapshot, vertices), frame.vertexCount * sizeof(Vertex));
+        copy(offsetof(Snapshot, effects), frame.effectCount * sizeof(Effect));
         slot.lock.store(2 * sequence, std::memory_order_release);
         header.latest.store(sequence, std::memory_order_release);
     }
@@ -340,6 +426,8 @@ namespace
             publish(m_memory, frame, ++m_sequence, nowNs(), kzGsFrameCount());
         }
 
+        TextureRing &textures() { return texturesIn(m_memory); }
+
     private:
         void *m_memory = nullptr;
         uint64_t m_sequence = 0;
@@ -354,9 +442,12 @@ namespace
 
     PS2Runtime::RecompiledFunction g_origWorld = nullptr, g_origViewBuild = nullptr, g_origFog = nullptr,
                                    g_origWeapon = nullptr, g_origStaticBatch = nullptr, g_origStaticSingle = nullptr, g_origSkinned = nullptr,
-                                   g_origSkinnedFaded = nullptr, g_origLimiter = nullptr, g_origKick = nullptr;
+                                   g_origSkinnedFaded = nullptr, g_origMaterial = nullptr, g_origBegin = nullptr, g_origReserve = nullptr,
+                                   g_origEnd = nullptr, g_origUseTextures = nullptr, g_origText = nullptr, g_origEndScene = nullptr,
+                                   g_origKick = nullptr, g_origGrade = nullptr, g_origGlow = nullptr, g_origFrameBlend = nullptr,
+                                   g_origLensBlur = nullptr, g_origCapture = nullptr;
 
-    // Every hook reads on entry only: the guest can yield inside the originals (kz_guest_call.h).
+    // Almost every hook reads on entry only: the guest can yield inside the originals (kz_guest_call.h).
     void world(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kzAddrs().world)
@@ -425,19 +516,104 @@ namespace
         g_origSkinnedFaded(rdram, ctx, rt);
     }
 
-    // The game builds one frame while the previous one is sent, so a frame is kept under its command buffer until the kick
-    // (see g_bufValid in kz_widescreen.cpp).
-    void limiter(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    void material(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
-        if (ctx->pc == kzAddrs().frameLimiter)
-            g_recorder->complete(Guest(rdram), Guest(rdram).word(kzAddrs().bufferIndex), nowNs());
-        g_origLimiter(rdram, ctx, rt);
+        if (ctx->pc == kMaterial)
+            g_recorder->shapes().material(getRegU32(ctx, 4), getRegU32(ctx, 5), getRegU32(ctx, 6));
+        g_origMaterial(rdram, ctx, rt);
+    }
+
+    void beginVertices(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kBeginVertices)
+            g_recorder->shapes().begin(getRegU32(ctx, 5), getRegU32(ctx, 6), getRegU32(ctx, 10));
+        g_origBegin(rdram, ctx, rt);
+    }
+
+    void reserveVertices(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kReserveVertices)
+            g_recorder->shapes().reserve(getRegU32(ctx, 6));
+        g_origReserve(rdram, ctx, rt);
+    }
+
+    void endVertices(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kEndVertices)
+            g_recorder->shape(Guest(rdram), getRegU32(ctx, 5));
+        g_origEnd(rdram, ctx, rt);
+    }
+
+    void useTextures(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kUseTextures)
+            g_recorder->shapes().textTexture(Guest(rdram), getRegU32(ctx, 4));
+        g_origUseTextures(rdram, ctx, rt);
+    }
+
+    void text(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const bool isStart = ctx->pc == kzAddrs().text;
+        const uint32_t ra = getRegU32(ctx, 31);
+        if (isStart)
+            g_recorder->shapes().beginText();
+        g_origText(rdram, ctx, rt);
+        if (!isStart)
+            return;
+        if (kzFinishGuestCall(rdram, ctx, rt, kzAddrs().text, ra))
+            g_recorder->text(Guest(rdram));
+        else
+            g_recorder->shapes().cancelText();
+    }
+
+    void grade(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kGrade)
+            g_recorder->grade(Guest(rdram), getRegU32(ctx, 5));
+        g_origGrade(rdram, ctx, rt);
+    }
+
+    // The brightness for heat vision is in the buffer that the glow is made in.
+    void glow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kGlow)
+            g_recorder->glow(Guest(rdram), getRegU32(ctx, 8), getRegU32(ctx, 5) == getRegU32(ctx, 6));
+        g_origGlow(rdram, ctx, rt);
+    }
+
+    void frameBlend(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kzAddrs().frameBlend)
+            g_recorder->effect(FrameBlendEffect, ctx->f[12]);
+        g_origFrameBlend(rdram, ctx, rt);
+    }
+
+    void lensBlur(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kzAddrs().lensBlur && Guest(rdram).word(getRegU32(ctx, 4) + 0x140u))
+            g_recorder->effect(LensBlurEffect, 1.0f);
+        g_origLensBlur(rdram, ctx, rt);
+    }
+
+    void capture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kCapture)
+            g_recorder->capture();
+        g_origCapture(rdram, ctx, rt);
+    }
+
+    // The game builds one frame while the previous one is sent, so a frame is kept under its command buffer until the kick.
+    void endScene(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kEndScene)
+            g_recorder->complete(Guest(rdram), Guest(rdram).word(kBuiltBufferIndex), nowNs());
+        g_origEndScene(rdram, ctx, rt);
     }
 
     void kick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kzAddrs().kick)
-            if (Snapshot *frame = g_recorder->take(Guest(rdram).word(kzAddrs().bufferIndex)))
+            if (Snapshot *frame = g_recorder->take(Guest(rdram).word(kzAddrs().bufferIndex) ^ 1u))
                 g_channel.send(*frame);
         g_origKick(rdram, ctx, rt);
     }
@@ -466,6 +642,7 @@ void kzBridgeInstall(PS2Runtime &runtime)
         return;
     }
     g_recorder = std::make_unique<Recorder>();
+    g_recorder->shapes().textures.open(&g_channel.textures());
     const KzAddrs &a = kzAddrs();
     const bool ok = hook(runtime, a.world, &world, g_origWorld) && hook(runtime, a.viewBuild, &viewBuild, g_origViewBuild) &&
                     hook(runtime, kz_hook::FogParams, &fog, g_origFog) && hook(runtime, a.viewmodel, &weapon, g_origWeapon) &&
@@ -473,7 +650,14 @@ void kzBridgeInstall(PS2Runtime &runtime)
                     hook(runtime, kStaticSingle, &staticSingle, g_origStaticSingle) &&
                     hook(runtime, kSkinned, &skinned, g_origSkinned) &&
                     hook(runtime, kSkinnedFaded, &skinnedFaded, g_origSkinnedFaded) &&
-                    hook(runtime, a.frameLimiter, &limiter, g_origLimiter) && hook(runtime, a.kick, &kick, g_origKick);
+                    hook(runtime, kMaterial, &material, g_origMaterial) && hook(runtime, kBeginVertices, &beginVertices, g_origBegin) &&
+                    hook(runtime, kReserveVertices, &reserveVertices, g_origReserve) &&
+                    hook(runtime, kEndVertices, &endVertices, g_origEnd) &&
+                    hook(runtime, kUseTextures, &useTextures, g_origUseTextures) && hook(runtime, a.text, &text, g_origText) &&
+                    hook(runtime, kGrade, &grade, g_origGrade) && hook(runtime, kGlow, &glow, g_origGlow) &&
+                    hook(runtime, a.frameBlend, &frameBlend, g_origFrameBlend) &&
+                    hook(runtime, a.lensBlur, &lensBlur, g_origLensBlur) && hook(runtime, kCapture, &capture, g_origCapture) &&
+                    hook(runtime, kEndScene, &endScene, g_origEndScene) && hook(runtime, a.kick, &kick, g_origKick);
     std::printf("[kz] bridge: %s \"%s\"\n", ok ? "publishing as" : "FAILED to install the hooks for", name.c_str());
 }
 
@@ -537,8 +721,6 @@ int kzBridgeSelfTest()
         put(entry + 0x10u + i * 4u, static_cast<float>(100u + i));
 
     Recorder recorder;
-    recorder.world(camera); // a frame that the frame limiter never saw
-    recorder.draw(guest, StaticMesh, rock, entry);
     recorder.world(camera);
     recorder.viewBuilt(guest);
     recorder.fog({1u, 10.0f, 200.0f, 0.0f, 0.5f, 0x80112233u});
@@ -771,5 +953,13 @@ int kzBridgeSelfTest()
               slots[1].parts[2].resource == rifle && slots[1].bones[skin.firstBone + 1u].rows[3][1] == 5.0f &&
               slots[1].lights[0].range == 4.0f,
           "published contents");
-    return failures;
+
+    // The frame in which the game keeps a picture shows nothing.
+    recorder.capture();
+    recorder.complete(guest, 0u, 5u);
+    check(!recorder.take(0u), "a frame that keeps a picture is left out");
+    recorder.complete(guest, 0u, 5u);
+    frame = recorder.take(0u);
+    check(frame && frame->captures == 1u, "kept pictures are counted");
+    return failures + shapesSelfTest();
 }

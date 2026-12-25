@@ -17,8 +17,8 @@ namespace kz_bridge
         static constexpr uint32_t kRamStart = 0x00100000u;
         static constexpr uint32_t kRamSize = 0x02000000u;
 
-        explicit Guest(const uint8_t *rdram)
-            : m_rdram(rdram)
+        explicit Guest(const uint8_t *rdram, const uint8_t *scratchpad = ps2GetScratchpadHostPtr())
+            : m_rdram(rdram), m_scratchpad(scratchpad)
         {
         }
 
@@ -27,14 +27,14 @@ namespace kz_bridge
         {
             if ((address & 0xF0000000u) == 0x70000000u)
             {
-                const uint8_t *scratchpad = ps2GetScratchpadHostPtr();
                 const uint32_t offset = address & 0x0FFFFFFFu;
-                if (!scratchpad || offset > PS2_SCRATCHPAD_SIZE - size)
+                if (!m_scratchpad || offset > PS2_SCRATCHPAD_SIZE - size)
                     return false;
-                std::memcpy(out, scratchpad + offset, size);
+                std::memcpy(out, m_scratchpad + offset, size);
                 return true;
             }
-            const uint32_t physical = address & 0x1FFFFFFFu;
+            // 0x3...: RAM without the cache, which is where command buffers are written. Only RAM is visible there.
+            const uint32_t physical = address & ((address & 0xF0000000u) == 0x30000000u ? 0x0FFFFFFFu : 0x1FFFFFFFu);
             if (physical < kRamStart || physical > kRamSize - size)
                 return false;
             std::memcpy(out, m_rdram + physical, size);
@@ -52,5 +52,6 @@ namespace kz_bridge
 
     private:
         const uint8_t *m_rdram;
+        const uint8_t *m_scratchpad;
     };
 }

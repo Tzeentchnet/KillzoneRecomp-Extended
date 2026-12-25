@@ -4,9 +4,9 @@
 // the natural alignment of every field. Any change here needs a new kVersion: a reader refuses versions it does not know,
 // and compares the sizes in the header with its own.
 //
-// The memory holds one Header and kSlots Snapshots. A snapshot describes one frame that the game built. It is written
-// when that frame is sent to the GS, into slot (sequence % kSlots), so the reader always has at least one frame's time to
-// copy the newest one:
+// The memory holds one Header, kSlots Snapshots and the TextureRing. A snapshot describes one frame that the game built. It
+// is written when that frame is sent to the GS, into slot (sequence % kSlots), so the reader always has at least one frame's
+// time to copy the newest one:
 //   writer: lock = 2 * sequence - 1, contents, lock = 2 * sequence, Header::latest = sequence
 //   reader: s = latest; the copy of slot (s % kSlots) is valid if lock was 2 * s before and after copying.
 
@@ -17,7 +17,7 @@
 namespace kz_bridge
 {
     inline constexpr uint32_t kMagic = 0x52425A4Bu; // "KZBR"
-    inline constexpr uint32_t kVersion = 2;
+    inline constexpr uint32_t kVersion = 3;
     inline constexpr uint32_t kSlots = 3;
     inline constexpr uint32_t kMaxFiles = 128;
     inline constexpr uint32_t kFileNameSize = 96;
@@ -26,7 +26,14 @@ namespace kz_bridge
     inline constexpr uint32_t kMaxParts = 8192;
     inline constexpr uint32_t kMaxBones = 16384;
     inline constexpr uint32_t kMaxLights = 256;
+    inline constexpr uint32_t kMaxShapes = 2048;
+    inline constexpr uint32_t kMaxLayers = 4096;
+    inline constexpr uint32_t kMaxTextures = 512;
+    inline constexpr uint32_t kMaxVertices = 65536;
+    inline constexpr uint32_t kMaxEffects = 8;
+    inline constexpr uint32_t kTextureBytes = 16u << 20;
     inline constexpr uint32_t kNone = 0xFFFFFFFFu;
+    inline constexpr uint32_t kCaptured = 0xFFFFFFFEu;
 
     struct Header
     {
@@ -37,7 +44,7 @@ namespace kz_bridge
         uint32_t slots;
         uint32_t processId;
         std::atomic<uint32_t> running; // 1 until the game process closes the bridge
-        uint32_t reserved;
+        uint32_t textureBytes;         // size of TextureRing::bytes
         std::atomic<uint64_t> latest; // sequence of the newest snapshot, 0 before the first one
         uint64_t reserved2[3];
     };
@@ -48,6 +55,7 @@ namespace kz_bridge
         HasFog = 1u << 1,    // fog is set (it may still say "off")
         SplitScreen = 1u << 2, // the world was drawn from more than one camera; camera, fog and draws are the first one's
         HasWeapon = 1u << 3,   // the first-person weapon was drawn; weapon is set
+        HasModels = 1u << 4,   // no world, but a menu shows 3D models: draws and shapes have them, and camera is set (object 0)
     };
 
     // Game axes: +Y forward and +Z up at zero rotation. Metres and degrees.
@@ -90,6 +98,8 @@ namespace kz_bridge
     enum MeshFlags : uint32_t
     {
         WithWeapon = 1u << 0, // of a drawn mesh: it was drawn through the lens of the first-person weapon, such as its muzzle flash
+        BlankFace = 1u << 1,  // of a part: a face that can have expressions, but without one. When the game draws the character, it draws a
+                              // shape with normals in its place
     };
 
     // A mesh resource in the world: one that was drawn, or a part of an object. (file, offset) is where its packets start
@@ -152,6 +162,114 @@ namespace kz_bridge
         uint32_t colour; // blue, green, red, alpha from the low byte
     };
 
+    enum ShapePass : uint32_t
+    {
+        WorldShape = 0,  // positions are in the world, seen through the camera
+        WeaponShape = 1, // the same, but seen through the lens of the first-person weapon
+        ScreenShape = 2, // positions are on the screen: x from -1 (left) to 1 (right), y from -1 (bottom) to 1 (top)
+    };
+
+    enum ShapeFlags : uint32_t
+    {
+        LineShape = 1u << 0,     // every two vertices are a line; otherwise every three are a triangle
+        ColouredShape = 1u << 1, // the vertices have colours of their own
+        NormalShape = 1u << 2,   // the vertices have normals
+    };
+
+    // Something that the game makes out of a few triangles each frame: particles, coronas, decals, and all of the HUD, menus
+    // and text. The game draws the shapes in this order, and the layers of each one over each other.
+    struct Shape
+    {
+        uint32_t pass;
+        uint32_t flags;
+        uint32_t firstVertex; // range in Snapshot::vertices
+        uint32_t vertexCount;
+        uint32_t firstLayer; // range in Snapshot::layers
+        uint32_t layerCount;
+        uint32_t drawsBefore; // how many of Snapshot::draws the game drew before it
+        float scissor[4];     // for ScreenShape, the part of the screen that it can cover: left, bottom, right, top
+    };
+
+    struct Vertex
+    {
+        float position[3];
+        float uv[4];       // two sets
+        int16_t normal[4]; // 32767 is 1.0, and the fourth one means nothing; zero without NormalShape
+        uint8_t colour[4]; // red, green, blue, alpha; 128 is 1.0
+    };
+
+    // How the GS draws a layer. The numbers are those that the game's own materials use.
+    struct Layer
+    {
+        uint32_t texture; // index into Snapshot::textures, or kNone, or kCaptured for the picture that Snapshot::captures counts
+        uint8_t operation;
+        uint8_t culling;
+        uint8_t depthTest;
+        uint8_t writesDepth;
+        uint8_t framebuffer;
+        uint8_t alphaTest;
+        uint8_t alphaReference; // 128 is 1.0
+        uint8_t clampU;
+        uint8_t clampV;
+        uint8_t filter;
+        uint8_t lighting;
+        uint8_t alphaSource;
+        uint8_t alpha; // 255 is 1.0
+        uint8_t fade;
+        uint8_t coordinates;
+        uint8_t ignoresFog;
+        uint8_t litFromBothSides;
+        uint8_t hasTransform;
+        uint8_t invertedAlpha; // only for operations 6 and 17: the texture's alpha is already how much the layer leaves of what is below
+        uint8_t reserved;
+        float fadeDistances[4];
+        float transform[6];
+    };
+
+    // Pixels and palette are in the ring at `start`, as the game's memory has them: in the order in which the console's
+    // memory swizzles them, and palettes of 256 colours with entries 8-15 and 16-23 of every 32 swapped. The palette follows
+    // right after the pixels.
+    struct Texture
+    {
+        uint64_t start;  // counted from the first byte that was ever written
+        uint32_t id;     // never the same for different contents
+        uint32_t width;
+        uint32_t height;
+        uint32_t bits;    // per pixel: 4 and 8 with a palette, 24 and 32 without
+        uint32_t size;    // of the pixels, in bytes
+        uint32_t colours; // in the palette, four bytes each: red, green, blue, alpha
+    };
+
+    // A byte that was written as number n is at bytes[n % kTextureBytes].
+    //   writer: end = the end of what comes next, then the bytes, then a snapshot that mentions them
+    //   reader: a copy that starts at n is valid if end <= n + kTextureBytes after copying.
+    // A texture that is still in use is written again before that can happen, with the same id.
+    struct TextureRing
+    {
+        std::atomic<uint64_t> end;
+        uint64_t reserved[7];
+        uint8_t bytes[kTextureBytes];
+    };
+
+    enum EffectKind : uint32_t
+    {
+        GlowEffect = 0,  // the picture's alpha looks up colours in the palette; blurred, they are added to the picture
+        GradeEffect = 1, // brightness looks up a colour in the palette, whose alpha says how much of the picture it replaces (128 is all)
+        HeatEffect = 2,  // like GlowEffect, but with the brightness that the picture had before the last GradeEffect
+        FrameBlendEffect = 3, // `strength` of the previous picture is mixed in
+        LensBlurEffect = 4,   // the picture is blurred, as if through a wet lens
+    };
+
+    // Something that changes everything that was drawn before it.
+    struct Effect
+    {
+        uint32_t kind;
+        uint32_t shapesBefore; // how many of Snapshot::shapes the game drew before it
+        uint32_t drawsBefore;
+        float strength;
+        uint8_t palette[256][4]; // red, green, blue, alpha
+    };
+
     struct Snapshot
     {
         std::atomic<uint64_t> lock;
@@ -173,6 +291,14 @@ namespace kz_bridge
         uint32_t partCount;
         uint32_t boneCount;
         uint32_t lightCount;
+        uint32_t shapeCount;
+        uint32_t layerCount;
+        uint32_t textureCount;
+        uint32_t vertexCount;
+        uint32_t effectCount;
+        // How often the game has kept a picture so far, to show it behind a dialog. When this changes, the game has just kept
+        // the picture of the last snapshot before this one, at half its size and a little blurred.
+        uint32_t captures;
         uint32_t reserved;
         char files[kMaxFiles][kFileNameSize]; // e.g. cache:Lumps/Level.7.1.beachhead.CoreStream, zero-terminated
         // Only as many as counted above are written.
@@ -181,20 +307,34 @@ namespace kz_bridge
         Mesh parts[kMaxParts];
         Bone bones[kMaxBones];
         Light lights[kMaxLights];
+        Shape shapes[kMaxShapes];
+        Layer layers[kMaxLayers];
+        Texture textures[kMaxTextures];
+        Vertex vertices[kMaxVertices];
+        Effect effects[kMaxEffects];
     };
 
     static_assert(std::atomic<uint32_t>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free);
     static_assert(sizeof(Header) == 64 && offsetof(Header, latest) == 32);
     static_assert(sizeof(Camera) == 68 && sizeof(Fog) == 24 && sizeof(Weapon) == 8);
     static_assert(sizeof(Mesh) == 96 && sizeof(Bone) == 48 && sizeof(Object) == 20 && sizeof(Light) == 28);
+    static_assert(sizeof(Shape) == 44 && sizeof(Vertex) == 40 && sizeof(Layer) == 64 && sizeof(Texture) == 32 &&
+                  sizeof(Effect) == 1040);
     static_assert(offsetof(Snapshot, camera) == 56 && offsetof(Snapshot, fog) == 124 && offsetof(Snapshot, weapon) == 148);
-    static_assert(offsetof(Snapshot, fileCount) == 156 && offsetof(Snapshot, files) == 184);
-    static_assert(offsetof(Snapshot, draws) == 184 + kMaxFiles * kFileNameSize);
+    static_assert(offsetof(Snapshot, fileCount) == 156 && offsetof(Snapshot, files) == 208);
+    static_assert(offsetof(Snapshot, draws) == 208 + kMaxFiles * kFileNameSize);
     static_assert(offsetof(Snapshot, objects) == offsetof(Snapshot, draws) + kMaxDraws * sizeof(Mesh));
     static_assert(offsetof(Snapshot, parts) == offsetof(Snapshot, objects) + kMaxObjects * sizeof(Object));
     static_assert(offsetof(Snapshot, bones) == offsetof(Snapshot, parts) + kMaxParts * sizeof(Mesh));
     static_assert(offsetof(Snapshot, lights) == offsetof(Snapshot, bones) + kMaxBones * sizeof(Bone));
-    static_assert(sizeof(Snapshot) == offsetof(Snapshot, lights) + kMaxLights * sizeof(Light));
+    static_assert(offsetof(Snapshot, shapes) == offsetof(Snapshot, lights) + kMaxLights * sizeof(Light));
+    static_assert(offsetof(Snapshot, layers) == offsetof(Snapshot, shapes) + kMaxShapes * sizeof(Shape));
+    static_assert(offsetof(Snapshot, textures) == offsetof(Snapshot, layers) + kMaxLayers * sizeof(Layer));
+    static_assert(offsetof(Snapshot, vertices) == offsetof(Snapshot, textures) + kMaxTextures * sizeof(Texture));
+    static_assert(offsetof(Snapshot, effects) == offsetof(Snapshot, vertices) + kMaxVertices * sizeof(Vertex));
+    static_assert(sizeof(Snapshot) == offsetof(Snapshot, effects) + kMaxEffects * sizeof(Effect));
+    static_assert(offsetof(TextureRing, bytes) == 64);
 
-    inline constexpr size_t kMappingSize = sizeof(Header) + kSlots * sizeof(Snapshot);
+    inline constexpr size_t kTexturesOffset = sizeof(Header) + kSlots * sizeof(Snapshot);
+    inline constexpr size_t kMappingSize = kTexturesOffset + sizeof(TextureRing);
 }

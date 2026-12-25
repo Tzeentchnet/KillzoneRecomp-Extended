@@ -244,13 +244,17 @@ a diagnostic convenience rather than a release-qualification path.
 
 ## External renderer
 
-`KZ_BRIDGE=1` lets another program draw the world. For every frame, the game then writes to shared memory named
+`KZ_BRIDGE=1` lets another program draw the game's picture. For every frame, the game then writes to shared memory named
 `Local\KillzoneBridge`:
 
 - the camera, the fog and the first-person weapon
 - all objects of the level with their meshes and poses, also those out of view
 - lights that come and go, such as muzzle flashes
 - the open stream files, which hold the meshes, and the meshes that were drawn
+- everything that is drawn without a mesh, as triangles with their materials and textures: the HUD, menus, text, particles,
+  decals and faces that talk
+- what happens to the whole picture, such as the colour grade and heat vision. Effects that are switched off in the settings are
+  not in it
 
 Nothing comes back from the other program, and the game looks and plays the same.
 

@@ -447,8 +447,13 @@ namespace kz_bridge
             break;
         }
         case kBlendShape: // a face; this is the one without an expression
+        {
+            const uint32_t first = m_frame->partCount;
             addModel(guest.word(resource + 0x70u), matrix, pose, depth + 1u);
+            for (uint32_t i = first; i < m_frame->partCount; ++i)
+                m_frame->parts[i].flags |= BlankFace;
             break;
+        }
         default:
             break;
         }
