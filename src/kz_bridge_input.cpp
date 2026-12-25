@@ -1,5 +1,4 @@
 #include "kz_bridge_input.h"
-#include "kz_input.h"
 
 #include <SDL3/SDL.h>
 
@@ -18,13 +17,6 @@ namespace kz_bridge
     namespace
     {
         constexpr uint32_t kPollsPerCheck = 128; // how often to look whether the owner still runs
-
-        void captureInput(bool isCaptured)
-        {
-            // SDL ignores controllers while none of the game's own windows has the focus.
-            SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, isCaptured ? "1" : "0");
-            kzInputSetCaptured(isCaptured, KzInputWindow::Renderer);
-        }
 
         // False if the event makes no sense. SDL's scancodes are the USB HID usages of the keyboard page.
         bool toSdl(const InputEvent &event, SDL_Event &out)
@@ -72,8 +64,6 @@ namespace kz_bridge
         }
     }
 
-    InputReader::InputReader() : m_target{&captureInput, [](const SDL_Event &event) { kzInputOnEvent(event); }} {}
-
     InputReader::~InputReader()
     {
 #ifdef _WIN32
@@ -108,6 +98,7 @@ namespace kz_bridge
     void InputReader::changeOwner(uint32_t owner)
     {
         setFocus(false);
+        m_target.view(BothWindows);
         m_owner = owner;
         m_polls = 0;
 #ifdef _WIN32
@@ -141,6 +132,12 @@ namespace kz_bridge
         if (event.kind == FocusInput)
         {
             setFocus(event.code != 0);
+            return;
+        }
+        if (event.kind == ViewInput)
+        {
+            if (event.code == GameWindow || event.code == RendererWindow)
+                m_target.view(static_cast<View>(event.code));
             return;
         }
         SDL_Event converted;
@@ -177,7 +174,8 @@ namespace kz_bridge
                 else if (e.type == SDL_EVENT_MOUSE_MOTION)
                     std::snprintf(text, sizeof(text), "motion %g %g", e.motion.xrel, e.motion.yrel);
                 seen.push_back(text);
-            }};
+            },
+            [](View view) { seen.push_back("view " + std::to_string(view)); }};
         const auto input = std::make_unique<Input>();
         const auto send = [&](uint32_t kind, uint32_t code, uint32_t flags = 0, float x = 0.0f, float y = 0.0f)
         {
@@ -205,7 +203,14 @@ namespace kz_bridge
             input->owner = self;
             send(KeyInput, SDL_SCANCODE_W, InputDown);
             reader.poll();
-            expect({}, "input without the focus is ignored");
+            expect({"view 0"}, "input without the focus is ignored");
+
+            send(ViewInput, GameWindow);
+            send(ViewInput, RendererWindow);
+            send(ViewInput, BothWindows);
+            send(ViewInput, 3);
+            reader.poll();
+            expect({"view 1", "view 2"}, "the windows can change without it");
 
             // The queue starts over in the middle of this.
             input->written = input->read = 3 * uint64_t{kMaxInput} - 4;
@@ -245,7 +250,7 @@ namespace kz_bridge
             check(input->owner == self, "a running owner stays");
             input->owner = 0;
             reader.poll();
-            expect({"capture", "release"}, "an owner that leaves takes the focus with it");
+            expect({"capture", "release", "view 0"}, "an owner that leaves takes the focus with it");
         }
 #ifdef _WIN32
         // A program that ends without a word.
@@ -261,12 +266,12 @@ namespace kz_bridge
             input->owner = process.dwProcessId;
             send(FocusInput, 1);
             reader.poll();
-            expect({"capture"}, "another program takes over");
+            expect({"view 0", "capture"}, "another program takes over");
             TerminateProcess(process.hProcess, 0);
             WaitForSingleObject(process.hProcess, 5000);
             for (uint32_t i = 0; i < kPollsPerCheck; ++i)
                 reader.poll();
-            expect({"release"}, "an owner that ended is noticed");
+            expect({"release", "view 0"}, "an owner that ended is noticed");
             check(input->owner == 0, "and the next one can start");
             CloseHandle(process.hThread);
             CloseHandle(process.hProcess);

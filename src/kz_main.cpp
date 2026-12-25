@@ -430,7 +430,7 @@ int main(int argc, char *argv[])
         kzLanguageInstall(runtime, kzRegion(), cfg.language);
         kzAimInstall(runtime);
         kzTimeFixInstall(runtime);
-        kzBridgeInstall(runtime); // KZ_BRIDGE only; before the hooks that change what it reads
+        kzBridgeInstall(runtime, automation ? nullptr : window); // KZ_BRIDGE only; before the hooks that change what it reads
         kzPostInstall(runtime);
         kzWin06WatchInstall(runtime); // KZ_WIN06_WATCH=1 only
         // Ultrawide hooks only when an ultrawide aspect or a field of view other than the game's is chosen (or forced for tests):
@@ -584,7 +584,8 @@ int main(int argc, char *argv[])
                 {
                     if (pumpProbe && e.type == SDL_EVENT_USER)
                         probeLatencyUs.push_back(static_cast<double>(SDL_GetTicksNS() - e.user.timestamp) / 1000.0);
-                    kzInputOnEvent(e);
+                    if (!kzBridgeTakeEvent(e)) // KZ_BRIDGE only: the key that switches to the external renderer
+                        kzInputOnEvent(e);
                     switch (e.type)
                     {
                     case SDL_EVENT_QUIT:

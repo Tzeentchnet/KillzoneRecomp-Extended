@@ -21,9 +21,9 @@ namespace kz_bridge
         {
             void (*capture)(bool isCaptured); // false also lets go of everything that is held down
             void (*event)(const SDL_Event &event);
+            void (*view)(View view); // BothWindows if the other program comes or goes
         };
 
-        InputReader(); // to kz_input
         explicit InputReader(const Target &target) : m_target(target) {}
         ~InputReader();
         InputReader(const InputReader &) = delete;

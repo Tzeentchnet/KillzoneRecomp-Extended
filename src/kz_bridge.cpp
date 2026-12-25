@@ -5,11 +5,15 @@
 #include "kz_bridge_input.h"
 #include "kz_bridge_objects.h"
 #include "kz_bridge_shapes.h"
+#include "kz_bridge_window.h"
 #include "kz_gs.h"
 #include "kz_guest_call.h"
 #include "kz_hook_addresses.h"
+#include "kz_input.h"
 #include "kz_region.h"
 #include "ps2_runtime.h"
+
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <chrono>
@@ -416,12 +420,15 @@ namespace
 #ifdef _WIN32
         header.processId = GetCurrentProcessId();
 #endif
+        header.window.store(0, std::memory_order_relaxed);
+        header.view.store(BothWindows, std::memory_order_relaxed);
         auto *slots = reinterpret_cast<Snapshot *>(static_cast<uint8_t *>(memory) + sizeof(Header));
         for (uint32_t i = 0; i < kSlots; ++i)
             slots[i].lock.store(0, std::memory_order_relaxed);
         texturesIn(memory).end.store(0, std::memory_order_relaxed);
         Input &input = inputIn(memory);
         input.owner.store(0, std::memory_order_seq_cst);
+        input.window.store(0, std::memory_order_relaxed);
         input.read.store(input.written.load(std::memory_order_acquire), std::memory_order_relaxed);
         header.running.store(1, std::memory_order_release);
     }
@@ -459,6 +466,18 @@ namespace
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     }
 
+    WindowSwitch g_windows;
+
+    void captureInput(bool isCaptured)
+    {
+        // SDL ignores controllers while none of the game's own windows has the focus.
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, isCaptured ? "1" : "0");
+        kzInputSetCaptured(isCaptured, KzInputWindow::Renderer);
+    }
+
+    constexpr InputReader::Target kInputTarget{&captureInput, [](const SDL_Event &event) { kzInputOnEvent(event); },
+                                               [](View view) { g_windows.change(view); }};
+
     // The shared memory. It disappears when neither the game nor a reader uses it any more.
     class Channel
     {
@@ -470,7 +489,7 @@ namespace
         }
 
         // Returns an empty string, or what went wrong.
-        std::string open(const std::string &name)
+        std::string open(const std::string &name, SDL_Window *window)
         {
 #ifdef _WIN32
             const std::string path = "Local\\" + name;
@@ -486,9 +505,11 @@ namespace
                 return "Windows error " + std::to_string(GetLastError());
             initialise(m_memory);
             m_input.open(&inputIn(m_memory));
+            g_windows.open(static_cast<Header *>(m_memory), &inputIn(m_memory), window);
             return {};
 #else
             (void)name;
+            (void)window;
             return "only available on Windows";
 #endif
         }
@@ -504,7 +525,7 @@ namespace
     private:
         void *m_memory = nullptr;
         uint64_t m_sequence = 0;
-        InputReader m_input;
+        InputReader m_input{kInputTarget};
 #ifdef _WIN32
         HANDLE m_mutex = nullptr;
         HANDLE m_mapping = nullptr;
@@ -725,7 +746,7 @@ namespace
     }
 }
 
-void kzBridgeInstall(PS2Runtime &runtime)
+void kzBridgeInstall(PS2Runtime &runtime, SDL_Window *window)
 {
     const char *value = std::getenv("KZ_BRIDGE");
     if (!value || !*value || std::strcmp(value, "0") == 0)
@@ -736,7 +757,7 @@ void kzBridgeInstall(PS2Runtime &runtime)
         return;
     }
     const std::string name = std::strcmp(value, "1") == 0 ? "KillzoneBridge" : value;
-    if (const std::string error = g_channel.open(name); !error.empty())
+    if (const std::string error = g_channel.open(name, window); !error.empty())
     {
         std::printf("[kz] bridge: OFF, %s\n", error.c_str());
         return;
@@ -762,6 +783,11 @@ void kzBridgeInstall(PS2Runtime &runtime)
                     hook(runtime, kBlurPicture, &blurPicture, g_origBlurPicture) && hook(runtime, kLoading, &loading, g_origLoading) &&
                     hook(runtime, kEndScene, &endScene, g_origEndScene) && hook(runtime, a.kick, &kick, g_origKick);
     std::printf("[kz] bridge: %s \"%s\"\n", ok ? "publishing as" : "FAILED to install the hooks for", name.c_str());
+}
+
+bool kzBridgeTakeEvent(const SDL_Event &event)
+{
+    return g_windows.take(event);
 }
 
 void kzBridgePollInput()
@@ -1069,5 +1095,5 @@ int kzBridgeSelfTest()
     recorder.complete(guest, 0u, 5u);
     frame = recorder.take(0u);
     check(frame && frame->captures == 1u, "kept pictures are counted");
-    return failures + shapesSelfTest() + inputSelfTest();
+    return failures + shapesSelfTest() + inputSelfTest() + windowSelfTest();
 }

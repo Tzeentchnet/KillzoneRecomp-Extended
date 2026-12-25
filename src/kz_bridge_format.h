@@ -18,7 +18,7 @@
 namespace kz_bridge
 {
     inline constexpr uint32_t kMagic = 0x52425A4Bu; // "KZBR"
-    inline constexpr uint32_t kVersion = 5;
+    inline constexpr uint32_t kVersion = 6;
     inline constexpr uint32_t kSlots = 3;
     inline constexpr uint32_t kMaxFiles = 128;
     inline constexpr uint32_t kFileNameSize = 96;
@@ -37,6 +37,14 @@ namespace kz_bridge
     inline constexpr uint32_t kNone = 0xFFFFFFFFu;
     inline constexpr uint32_t kCaptured = 0xFFFFFFFEu;
 
+    // Which of the two windows the player sees: the game's own one, or that of the other program.
+    enum View : uint32_t
+    {
+        BothWindows = 0, // until the player chooses one
+        GameWindow = 1,
+        RendererWindow = 2,
+    };
+
     struct Header
     {
         uint32_t magic;
@@ -48,7 +56,10 @@ namespace kz_bridge
         std::atomic<uint32_t> running; // 1 until the game process closes the bridge
         uint32_t textureBytes;         // size of TextureRing::bytes
         std::atomic<uint64_t> latest; // sequence of the newest snapshot, 0 before the first one
-        uint64_t reserved2[3];
+        std::atomic<uint64_t> window; // handle of the game's own window, 0 if it cannot be seen
+        std::atomic<uint32_t> view;   // a View: the window that the player wants. The renderer follows it with its own one
+        uint32_t reserved;
+        uint64_t reserved2;
     };
 
     enum SnapshotFlags : uint32_t
@@ -260,6 +271,8 @@ namespace kz_bridge
         ButtonInput = 2, // code: 1 left, 2 right, 3 middle, 4 and 5 at the side
         WheelInput = 3,  // y: notches, positive away from the player
         MotionInput = 4, // x to the right and y towards the player, in counts of the mouse
+        ViewInput = 5,   // code GameWindow: the player wants the game's own window; RendererWindow: the other one can be seen
+                         // now, as Header::view says, so the game's own one can go
     };
 
     enum InputFlags : uint32_t
@@ -290,7 +303,8 @@ namespace kz_bridge
         uint32_t reserved;
         std::atomic<uint64_t> written;
         std::atomic<uint64_t> read;
-        uint64_t reserved2[5];
+        std::atomic<uint64_t> window; // handle of the owner's window, or 0
+        uint64_t reserved2[4];
         InputEvent events[kMaxInput];
     };
 
@@ -360,7 +374,7 @@ namespace kz_bridge
     };
 
     static_assert(std::atomic<uint32_t>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free);
-    static_assert(sizeof(Header) == 64 && offsetof(Header, latest) == 32);
+    static_assert(sizeof(Header) == 64 && offsetof(Header, latest) == 32 && offsetof(Header, view) == 48);
     static_assert(sizeof(Camera) == 68 && sizeof(Fog) == 24 && sizeof(Weapon) == 8);
     static_assert(sizeof(Mesh) == 96 && sizeof(Bone) == 48 && sizeof(Object) == 20 && sizeof(Light) == 28);
     static_assert(sizeof(Shape) == 44 && sizeof(Vertex) == 40 && sizeof(Layer) == 64 && sizeof(Texture) == 32 &&
@@ -379,7 +393,8 @@ namespace kz_bridge
     static_assert(offsetof(Snapshot, effects) == offsetof(Snapshot, vertices) + kMaxVertices * sizeof(Vertex));
     static_assert(sizeof(Snapshot) == offsetof(Snapshot, effects) + kMaxEffects * sizeof(Effect));
     static_assert(offsetof(TextureRing, bytes) == 64);
-    static_assert(sizeof(InputEvent) == 32 && offsetof(Input, written) == 8 && offsetof(Input, events) == 64);
+    static_assert(sizeof(InputEvent) == 32 && offsetof(Input, written) == 8 && offsetof(Input, window) == 24 &&
+                  offsetof(Input, events) == 64);
 
     inline constexpr size_t kTexturesOffset = sizeof(Header) + kSlots * sizeof(Snapshot);
     inline constexpr size_t kInputOffset = kTexturesOffset + sizeof(TextureRing);
