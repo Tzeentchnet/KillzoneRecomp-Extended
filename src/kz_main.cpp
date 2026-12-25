@@ -613,6 +613,7 @@ int main(int argc, char *argv[])
                     }
                 }
             }
+            kzBridgePollInput(); // KZ_BRIDGE only: from the window of an external renderer
             kzInputPoll();
             kzTestingPoll();
             SDL_Delay(1);

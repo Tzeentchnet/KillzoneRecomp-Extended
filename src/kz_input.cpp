@@ -121,7 +121,8 @@ namespace
         bool kbmSeen = false; // any keyboard/mouse input has happened yet
         float stickMouseDx = 0.0f; // counts since last pad read (right-stick fallback)
         float stickMouseDy = 0.0f;
-        bool captured = false;
+        std::array<bool, 2> capturedBy{}; // by KzInputWindow
+        bool captured = false; // by any of them
         bool aimPatchActive = false;
         uint64_t gameplayUntil = 0; // SDL ticks: the aim patch ran recently (in gameplay, not paused / in a menu)
         uint16_t pulseMask = 0;     // kzInputPulseButton
@@ -259,12 +260,15 @@ namespace
         s.rumble.deadline = s.rumble.commandAt + kRumbleLeaseMs;
     }
 
-    void setCapturedLocked(State &s, bool captured)
+    void setCapturedLocked(State &s, bool captured, KzInputWindow window = KzInputWindow::Own)
     {
-        s.captured = captured;
+        s.capturedBy[static_cast<size_t>(window)] = captured;
+        // When the player goes from one window to the other, it can be both for a moment.
+        s.captured = s.capturedBy[0] || s.capturedBy[1];
         if (!captured)
         {
-            stopRumbleLocked(s);
+            if (!s.captured)
+                stopRumbleLocked(s);
             s.keys.fill(false);
             s.mouseButtons.fill(false);
         }
@@ -754,11 +758,11 @@ void kzInputShutdown()
     s.controllerGlyphFamily = KzControllerGlyphFamily::Original;
 }
 
-void kzInputSetCaptured(bool captured)
+void kzInputSetCaptured(bool captured, KzInputWindow window)
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    setCapturedLocked(s, captured);
+    setCapturedLocked(s, captured, window);
 }
 
 void kzInputSetTextEntryActive()
@@ -1161,6 +1165,15 @@ int kzInputSelfTest()
     applyRumbleLocked(s, 3500u);
     check(g_rumbleTestCapture.calls == 4 && !s.rumble.active && !s.rumble.pending,
           "rumble: already-stale commands are discarded");
+    setCapturedLocked(s, true, KzInputWindow::Renderer);
+    setCapturedLocked(s, false, KzInputWindow::Own); // Windows tells the window that loses the focus last
+    check(s.captured, "focus: the renderer's window keeps it");
+    setCapturedLocked(s, true, KzInputWindow::Own);
+    s.keys[SDL_SCANCODE_W] = true;
+    setCapturedLocked(s, false, KzInputWindow::Renderer);
+    check(s.captured && !s.keys[SDL_SCANCODE_W], "focus: back to the game's window, with nothing held down");
+    setCapturedLocked(s, false, KzInputWindow::Own);
+    check(!s.captured, "focus: neither window");
     g_rumbleGamepad = savedRumbleGamepad;
     s.gamepad = savedGamepad;
     s.captured = savedCaptured;

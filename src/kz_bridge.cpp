@@ -2,6 +2,7 @@
 #include "kz_addrs.h"
 #include "kz_bridge_format.h"
 #include "kz_bridge_guest.h"
+#include "kz_bridge_input.h"
 #include "kz_bridge_objects.h"
 #include "kz_bridge_shapes.h"
 #include "kz_gs.h"
@@ -333,6 +334,11 @@ namespace
         return *reinterpret_cast<TextureRing *>(static_cast<uint8_t *>(memory) + kTexturesOffset);
     }
 
+    Input &inputIn(void *memory)
+    {
+        return *reinterpret_cast<Input *>(static_cast<uint8_t *>(memory) + kInputOffset);
+    }
+
     void initialise(void *memory)
     {
         Header &header = *static_cast<Header *>(memory);
@@ -352,6 +358,9 @@ namespace
         for (uint32_t i = 0; i < kSlots; ++i)
             slots[i].lock.store(0, std::memory_order_relaxed);
         texturesIn(memory).end.store(0, std::memory_order_relaxed);
+        Input &input = inputIn(memory);
+        input.owner.store(0, std::memory_order_seq_cst);
+        input.read.store(input.written.load(std::memory_order_acquire), std::memory_order_relaxed);
         header.running.store(1, std::memory_order_release);
     }
 
@@ -414,6 +423,7 @@ namespace
             if (!m_memory)
                 return "Windows error " + std::to_string(GetLastError());
             initialise(m_memory);
+            m_input.open(&inputIn(m_memory));
             return {};
 #else
             (void)name;
@@ -427,10 +437,12 @@ namespace
         }
 
         TextureRing &textures() { return texturesIn(m_memory); }
+        InputReader &input() { return m_input; }
 
     private:
         void *m_memory = nullptr;
         uint64_t m_sequence = 0;
+        InputReader m_input;
 #ifdef _WIN32
         HANDLE m_mutex = nullptr;
         HANDLE m_mapping = nullptr;
@@ -659,6 +671,11 @@ void kzBridgeInstall(PS2Runtime &runtime)
                     hook(runtime, a.lensBlur, &lensBlur, g_origLensBlur) && hook(runtime, kCapture, &capture, g_origCapture) &&
                     hook(runtime, kEndScene, &endScene, g_origEndScene) && hook(runtime, a.kick, &kick, g_origKick);
     std::printf("[kz] bridge: %s \"%s\"\n", ok ? "publishing as" : "FAILED to install the hooks for", name.c_str());
+}
+
+void kzBridgePollInput()
+{
+    g_channel.input().poll();
 }
 
 int kzBridgeSelfTest()
@@ -961,5 +978,5 @@ int kzBridgeSelfTest()
     recorder.complete(guest, 0u, 5u);
     frame = recorder.take(0u);
     check(frame && frame->captures == 1u, "kept pictures are counted");
-    return failures + shapesSelfTest();
+    return failures + shapesSelfTest() + inputSelfTest();
 }

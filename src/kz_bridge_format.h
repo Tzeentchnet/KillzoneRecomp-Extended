@@ -4,11 +4,12 @@
 // the natural alignment of every field. Any change here needs a new kVersion: a reader refuses versions it does not know,
 // and compares the sizes in the header with its own.
 //
-// The memory holds one Header, kSlots Snapshots and the TextureRing. A snapshot describes one frame that the game built. It
+// The memory holds one Header, kSlots Snapshots, the TextureRing and the Input. A snapshot describes one frame that the game built. It
 // is written when that frame is sent to the GS, into slot (sequence % kSlots), so the reader always has at least one frame's
 // time to copy the newest one:
 //   writer: lock = 2 * sequence - 1, contents, lock = 2 * sequence, Header::latest = sequence
 //   reader: s = latest; the copy of slot (s % kSlots) is valid if lock was 2 * s before and after copying.
+// Input goes the other way. It is the only part that the reader writes.
 
 #include <atomic>
 #include <cstddef>
@@ -17,7 +18,7 @@
 namespace kz_bridge
 {
     inline constexpr uint32_t kMagic = 0x52425A4Bu; // "KZBR"
-    inline constexpr uint32_t kVersion = 3;
+    inline constexpr uint32_t kVersion = 4;
     inline constexpr uint32_t kSlots = 3;
     inline constexpr uint32_t kMaxFiles = 128;
     inline constexpr uint32_t kFileNameSize = 96;
@@ -32,6 +33,7 @@ namespace kz_bridge
     inline constexpr uint32_t kMaxVertices = 65536;
     inline constexpr uint32_t kMaxEffects = 8;
     inline constexpr uint32_t kTextureBytes = 16u << 20;
+    inline constexpr uint32_t kMaxInput = 1024;
     inline constexpr uint32_t kNone = 0xFFFFFFFFu;
     inline constexpr uint32_t kCaptured = 0xFFFFFFFEu;
 
@@ -251,6 +253,47 @@ namespace kz_bridge
         uint8_t bytes[kTextureBytes];
     };
 
+    enum InputKind : uint32_t
+    {
+        FocusInput = 0,  // code 1: the player now uses the other program's window; 0: no longer. Nothing is held down after either
+        KeyInput = 1,    // code: the key as a USB HID usage of the keyboard page, so its place on the keyboard
+        ButtonInput = 2, // code: 1 left, 2 right, 3 middle, 4 and 5 at the side
+        WheelInput = 3,  // y: notches, positive away from the player
+        MotionInput = 4, // x to the right and y towards the player, in counts of the mouse
+    };
+
+    enum InputFlags : uint32_t
+    {
+        InputDown = 1u << 0,    // for keys and buttons: pressed, not released
+        InputRepeat = 1u << 1,  // the key was already down
+        InputShifted = 1u << 2, // the key types its other character, such as a capital letter
+    };
+
+    struct InputEvent
+    {
+        uint32_t kind;
+        uint32_t code;
+        uint32_t flags;
+        float x;
+        float y;
+        uint32_t reserved;
+        uint64_t time; // when it was sent, on the clock of Snapshot::sentAt
+    };
+
+    // What the player does in the other program's window. One program at a time sends it: the one that has changed `owner` from
+    // 0 to its process ID. It sets that back to 0 when it is done; if it cannot, the game does.
+    //   owner: events[written % kMaxInput] = event, ++written; only while written - read < kMaxInput
+    //   game:  takes events[read % kMaxInput], ++read; until read == written
+    struct Input
+    {
+        std::atomic<uint32_t> owner;
+        uint32_t reserved;
+        std::atomic<uint64_t> written;
+        std::atomic<uint64_t> read;
+        uint64_t reserved2[5];
+        InputEvent events[kMaxInput];
+    };
+
     enum EffectKind : uint32_t
     {
         GlowEffect = 0,  // the picture's alpha looks up colours in the palette; blurred, they are added to the picture
@@ -334,7 +377,9 @@ namespace kz_bridge
     static_assert(offsetof(Snapshot, effects) == offsetof(Snapshot, vertices) + kMaxVertices * sizeof(Vertex));
     static_assert(sizeof(Snapshot) == offsetof(Snapshot, effects) + kMaxEffects * sizeof(Effect));
     static_assert(offsetof(TextureRing, bytes) == 64);
+    static_assert(sizeof(InputEvent) == 32 && offsetof(Input, written) == 8 && offsetof(Input, events) == 64);
 
     inline constexpr size_t kTexturesOffset = sizeof(Header) + kSlots * sizeof(Snapshot);
-    inline constexpr size_t kMappingSize = kTexturesOffset + sizeof(TextureRing);
+    inline constexpr size_t kInputOffset = kTexturesOffset + sizeof(TextureRing);
+    inline constexpr size_t kMappingSize = kInputOffset + sizeof(Input);
 }

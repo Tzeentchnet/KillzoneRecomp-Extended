@@ -256,7 +256,9 @@ a diagnostic convenience rather than a release-qualification path.
 - what happens to the whole picture, such as the colour grade and heat vision. Effects that are switched off in the settings are
   not in it
 
-Nothing comes back from the other program, and the game looks and plays the same.
+The other program can send mouse and keyboard input back while the player uses its window. The game treats that like input in
+its own window, with the same bindings and settings, and controllers work for both windows. Apart from that, the game looks
+and plays the same.
 
 ```text
 KZ_BRIDGE=0|1|<name of the memory>

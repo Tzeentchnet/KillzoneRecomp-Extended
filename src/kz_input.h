@@ -41,7 +41,15 @@ void kzInputInit(const std::filesystem::path &bindingsIni);
 void kzInputShutdown();
 void kzInputOnEvent(const SDL_Event &event);
 void kzInputPoll(); // once per host frame
-void kzInputSetCaptured(bool captured); // mouse captured by the game window (relative mode)
+
+// The windows that input can come from: the game's own one, and that of an external renderer (kz_bridge_input.h).
+enum class KzInputWindow
+{
+    Own,
+    Renderer,
+};
+// Whether that window has the focus and the mouse is captured by it (relative mode). False lets go of all keys and buttons.
+void kzInputSetCaptured(bool captured, KzInputWindow window = KzInputWindow::Own);
 
 // Registered with ps2SetPadProvider. Port 0 slot 0 only; returns false for other ports so they report disconnected.
 bool kzPadProvider(int port, int slot, uint8_t *data, size_t size);
