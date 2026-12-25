@@ -1,9 +1,10 @@
 #pragma once
 
 // Link to an external renderer that draws the game's world itself. KZ_BRIDGE=1 publishes a snapshot of every frame in
-// shared memory: camera, fog, open stream files and the drawn meshes with their place on the disc (kz_bridge_format.h).
-// Any other value of KZ_BRIDGE is used as the name of the memory, so that several games can run side by side. The hooks
-// only read, and nothing is hooked or allocated while KZ_BRIDGE is unset. Windows and the US disc only.
+// shared memory: camera, fog, open stream files, moving lights, the drawn meshes, and every object of the level, also
+// those out of view, with its meshes and the pose of its bones (kz_bridge_format.h). Meshes are named by their place on
+// the disc. Any other value of KZ_BRIDGE is used as the name of the memory, so that several games can run side by side.
+// The hooks only read, and nothing is hooked or allocated while KZ_BRIDGE is unset. Windows and the US disc only.
 
 class PS2Runtime;
 

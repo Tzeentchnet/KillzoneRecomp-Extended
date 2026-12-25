@@ -1,6 +1,8 @@
 #include "kz_bridge.h"
 #include "kz_addrs.h"
 #include "kz_bridge_format.h"
+#include "kz_bridge_guest.h"
+#include "kz_bridge_objects.h"
 #include "kz_gs.h"
 #include "kz_hook_addresses.h"
 #include "kz_region.h"
@@ -26,11 +28,14 @@
 //   calls 0x3C8E70 to build the matrices, so that call is where the camera is read.
 //   Fog 0x151180 (a1 0x101 = on, a2 colour, f12 start, f13 end, f14/f15 densities at both), called for the world pass
 //   from the two return addresses below.
+//   First-person weapon 0x220018: it and its effects are drawn after the world, with another field of view.
 //   Mesh draws, all with a0 = resource and a render entry (0x80 bytes, object-to-world matrix at +0x10):
 //     0x3F3438 a batch of one static mesh (a2 entries, a3 their indices, t0 count); a single one goes to 0x3F4228
 //     0x3F4228 one static mesh (a2 entry)
-//     0x400D18 one skinned mesh (a2 entry); faded ones go on to 0x4018A0, which can also be called on its own
+//     0x400D18 one skinned mesh (a2 entry, bone matrices at +0x74, skeleton at +0x20 of the resource); faded ones go on to
+//     0x4018A0, which can also be called on its own
 //   Resource manager *0x559170: which file every loaded resource came from (findMesh).
+//   Objects, seen or not: kz_bridge_objects.cpp.
 namespace
 {
     using namespace kz_bridge;
@@ -44,32 +49,6 @@ namespace
     constexpr uint32_t kFogOnReturn = 0x001C1C30u;
     constexpr uint32_t kFogOffReturn = 0x001C1C0Cu;
     constexpr uint32_t kRenderEntrySize = 0x80u;
-    constexpr uint32_t kRamSize = 0x02000000u;
-
-    // Copies guest memory. False (and nothing copied) outside the RAM the game uses and the scratchpad.
-    bool readGuest(const uint8_t *rdram, uint32_t address, void *out, uint32_t size)
-    {
-        if ((address & 0xF0000000u) == 0x70000000u)
-        {
-            const uint8_t *scratchpad = ps2GetScratchpadHostPtr();
-            const uint32_t offset = address & 0x0FFFFFFFu;
-            if (!scratchpad || offset > PS2_SCRATCHPAD_SIZE - size)
-                return false;
-            std::memcpy(out, scratchpad + offset, size);
-            return true;
-        }
-        const uint32_t physical = address & 0x1FFFFFFFu;
-        if (physical < 0x00100000u || physical > kRamSize - size)
-            return false;
-        std::memcpy(out, rdram + physical, size);
-        return true;
-    }
-    uint32_t readWord(const uint8_t *rdram, uint32_t address)
-    {
-        uint32_t value = 0;
-        readGuest(rdram, address, &value, sizeof(value));
-        return value;
-    }
 
     // The game's hash of a pointer.
     uint32_t hashPointer(uint32_t p)
@@ -83,25 +62,25 @@ namespace
 
     struct Place
     {
-        uint32_t file = kNoFile;
+        uint32_t file = kNone;
         uint32_t offset = 0;
     };
 
     // Looks a resource up in the resource manager's map (+0x30 table, +0x38 mask): open addressing, entries of 0x1C bytes
     // {bit 31 = used, key, hash, vector of (file, offset) pairs: size, count, capacity, data}. A resource that several
     // files contain has several pairs; the level's own file is preferred, then the first pair.
-    Place findMesh(const uint8_t *rdram, uint32_t manager, uint32_t levelFile, uint32_t resource)
+    Place findMesh(const Guest &guest, uint32_t manager, uint32_t levelFile, uint32_t resource)
     {
         Place place;
-        const uint32_t table = readWord(rdram, manager + 0x30u);
-        const uint32_t mask = readWord(rdram, manager + 0x38u);
+        const uint32_t table = guest.word(manager + 0x30u);
+        const uint32_t mask = guest.word(manager + 0x38u);
         const uint32_t hash = hashPointer(resource);
         if (!table || mask > 0xFFFFu)
             return place;
         for (uint32_t step = 0; step <= mask; ++step)
         {
             uint32_t entry[7];
-            if (!readGuest(rdram, table + ((hash + step) & mask) * sizeof(entry), entry, sizeof(entry)) ||
+            if (!guest.copy(table + ((hash + step) & mask) * sizeof(entry), entry, sizeof(entry)) ||
                 !(entry[0] & 0x80000000u))
                 return place;
             if (entry[1] != resource)
@@ -109,9 +88,9 @@ namespace
             for (uint32_t i = 0; i < std::min(entry[4], 64u); ++i)
             {
                 uint32_t pair[2];
-                if (!readGuest(rdram, entry[6] + i * sizeof(pair), pair, sizeof(pair)) || pair[0] >= kMaxFiles)
+                if (!guest.copy(entry[6] + i * sizeof(pair), pair, sizeof(pair)) || pair[0] >= kMaxFiles)
                     continue;
-                if (place.file == kNoFile || pair[0] == levelFile)
+                if (place.file == kNone || pair[0] == levelFile)
                     place = {pair[0], pair[1]};
             }
             return place;
@@ -140,14 +119,14 @@ namespace
                 m_camera = camera;
         }
 
-        void viewBuilt(const uint8_t *rdram)
+        void viewBuilt(const Guest &guest)
         {
             if (m_views != 1)
                 return;
             Camera &out = m_building->camera;
             float axes[16]; // right, forward, up and position, each with a fourth value
             float lens[4];  // near, far, field of view, aspect
-            if (!readGuest(rdram, m_camera + 0x20u, axes, sizeof(axes)) || !readGuest(rdram, m_camera + 0x68u, lens, sizeof(lens)))
+            if (!guest.copy(m_camera + 0x20u, axes, sizeof(axes)) || !guest.copy(m_camera + 0x68u, lens, sizeof(lens)))
                 return;
             out.object = m_camera;
             std::copy_n(axes + 0, 3, out.right);
@@ -159,7 +138,11 @@ namespace
             out.verticalFov = lens[2];
             out.aspect = lens[3];
             m_building->flags |= HasCamera;
+            m_weaponView = firstPersonView(guest);
         }
+
+        // Everything that is drawn after the world belongs to the first-person weapon.
+        void weapon() { m_isWeapon = true; }
 
         void fog(const Fog &fog)
         {
@@ -169,40 +152,51 @@ namespace
             m_building->flags |= HasFog;
         }
 
-        void mesh(const uint8_t *rdram, MeshKind kind, uint32_t resource, uint32_t entry)
+        void draw(const Guest &guest, MeshKind kind, uint32_t resource, uint32_t entry)
         {
-            if (m_views > 1)
+            Snapshot &frame = *m_building;
+            if (m_views != 1) // 0: a menu, which can go on for many frames without the frame limiter
                 return;
-            if (m_building->meshCount == kMaxMeshes)
+            if (frame.drawCount == kMaxDraws)
             {
-                ++m_building->droppedMeshes;
+                ++frame.dropped;
                 return;
             }
-            Mesh &out = m_building->meshes[m_building->meshCount++];
+            Mesh &out = frame.draws[frame.drawCount++];
+            out = {};
             out.kind = kind;
             out.resource = resource;
-            out.file = kNoFile;
-            out.offset = 0;
-            if (!readGuest(rdram, entry + 0x10u, out.matrix, sizeof(out.matrix)))
-                std::fill(std::begin(out.matrix), std::end(out.matrix), 0.0f);
+            out.file = out.part = kNone;
+            out.flags = m_isWeapon ? WithWeapon : 0u;
+            guest.copy(entry + 0x10u, out.matrix, sizeof(out.matrix));
+            if (kind == SkinnedMesh)
+            {
+                out.firstBone = frame.boneCount;
+                const uint32_t bones = skeletonSize(guest, guest.word(resource + 0x20u));
+                out.boneCount = copyBones(guest, frame, guest.word(entry + 0x74u), bones);
+            }
         }
 
         // The game has built the frame into command buffer `buffer`.
-        void complete(const uint8_t *rdram, uint32_t buffer, uint64_t now)
+        void complete(const Guest &guest, uint32_t buffer, uint64_t now)
         {
             Snapshot &frame = *m_building;
             if (m_views > 1)
                 frame.flags |= SplitScreen;
-            const uint32_t manager = readWord(rdram, kResourceManagerPtr);
-            const uint32_t levelFile = readFiles(rdram, manager, frame);
-            for (uint32_t i = 0; i < frame.meshCount; ++i)
+            if (frame.flags & HasCamera)
+                m_objects.read(guest, frame, m_weaponView);
+            const uint32_t manager = guest.word(kResourceManagerPtr);
+            const uint32_t levelFile = readFiles(guest, manager, frame);
+            const auto locate = [&](Mesh &mesh)
             {
-                const Place place = findMesh(rdram, manager, levelFile, frame.meshes[i].resource);
-                frame.meshes[i].file = place.file < frame.fileCount ? place.file : kNoFile;
-                frame.meshes[i].offset = place.offset;
-            }
-            frame.vsync = readWord(rdram, kzAddrs().vsyncCounter);
-            readGuest(rdram, kzAddrs().nowSeconds, &frame.gameSeconds, sizeof(frame.gameSeconds));
+                const Place place = findMesh(guest, manager, levelFile, mesh.resource);
+                mesh.file = place.file < frame.fileCount ? place.file : kNone;
+                mesh.offset = place.offset;
+            };
+            std::for_each_n(frame.draws, frame.drawCount, locate);
+            std::for_each_n(frame.parts, frame.partCount, locate);
+            frame.vsync = guest.word(kzAddrs().vsyncCounter);
+            frame.gameSeconds = guest.read<float>(kzAddrs().nowSeconds);
             frame.builtAt = now;
             std::swap(m_building, m_complete[buffer & 1u]);
             m_valid[buffer & 1u] = true;
@@ -219,37 +213,45 @@ namespace
         // The rest is always written before it counts.
         void clear()
         {
-            m_building->flags = m_building->meshCount = m_building->droppedMeshes = m_building->fileCount = 0;
-            m_building->camera = {};
-            m_building->fog = {};
+            Snapshot &frame = *m_building;
+            frame.flags = frame.dropped = 0;
+            frame.fileCount = frame.drawCount = frame.objectCount = frame.partCount = frame.boneCount = frame.lightCount = 0;
+            frame.camera = {};
+            frame.fog = {};
+            frame.weapon = {};
             m_views = 0;
+            m_weaponView = 0;
+            m_isWeapon = false;
         }
 
         // The open stream files (+0x20 count, +0x28 entries {string, size}; the text starts at string +0x10). Returns the
         // index of the level's file.
-        static uint32_t readFiles(const uint8_t *rdram, uint32_t manager, Snapshot &frame)
+        static uint32_t readFiles(const Guest &guest, uint32_t manager, Snapshot &frame)
         {
-            uint32_t levelFile = kNoFile;
-            const uint32_t entries = readWord(rdram, manager + 0x28u);
-            frame.fileCount = entries ? std::min(readWord(rdram, manager + 0x20u), kMaxFiles) : 0;
+            uint32_t levelFile = kNone;
+            const uint32_t entries = guest.word(manager + 0x28u);
+            frame.fileCount = entries ? std::min(guest.word(manager + 0x20u), kMaxFiles) : 0;
             for (uint32_t i = 0; i < frame.fileCount; ++i)
             {
                 char *name = frame.files[i];
-                const uint32_t text = readWord(rdram, entries + i * 8u);
-                if (!text || !readGuest(rdram, text + 0x10u, name, kFileNameSize))
+                const uint32_t text = guest.word(entries + i * 8u);
+                if (!text || !guest.copy(text + 0x10u, name, kFileNameSize))
                     name[0] = '\0';
                 name[kFileNameSize - 1] = '\0';
-                if (levelFile == kNoFile && std::strstr(name, "/Level."))
+                if (levelFile == kNone && std::strstr(name, "/Level."))
                     levelFile = i;
             }
             return levelFile;
         }
 
+        ObjectReader m_objects;
         std::unique_ptr<Snapshot> m_building;
         std::unique_ptr<Snapshot> m_complete[2]; // by command buffer
         bool m_valid[2] = {false, false};
         uint32_t m_views = 0;
         uint32_t m_camera = 0;
+        uint32_t m_weaponView = 0;
+        bool m_isWeapon = false;
     };
 
     void initialise(void *memory)
@@ -282,9 +284,14 @@ namespace
         frame.gsFrame = gsFrame;
         slot.lock.store(2 * sequence - 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
-        constexpr size_t first = offsetof(Snapshot, sequence);
-        std::memcpy(reinterpret_cast<uint8_t *>(&slot) + first, reinterpret_cast<const uint8_t *>(&frame) + first,
-                    offsetof(Snapshot, meshes) + frame.meshCount * sizeof(Mesh) - first);
+        const auto copy = [&](size_t offset, size_t size)
+        { std::memcpy(reinterpret_cast<uint8_t *>(&slot) + offset, reinterpret_cast<const uint8_t *>(&frame) + offset, size); };
+        copy(offsetof(Snapshot, sequence), offsetof(Snapshot, draws) - offsetof(Snapshot, sequence));
+        copy(offsetof(Snapshot, draws), frame.drawCount * sizeof(Mesh));
+        copy(offsetof(Snapshot, objects), frame.objectCount * sizeof(Object));
+        copy(offsetof(Snapshot, parts), frame.partCount * sizeof(Mesh));
+        copy(offsetof(Snapshot, bones), frame.boneCount * sizeof(Bone));
+        copy(offsetof(Snapshot, lights), frame.lightCount * sizeof(Light));
         slot.lock.store(2 * sequence, std::memory_order_release);
         header.latest.store(sequence, std::memory_order_release);
     }
@@ -346,7 +353,7 @@ namespace
     std::unique_ptr<Recorder> g_recorder; // null while the bridge is off
 
     PS2Runtime::RecompiledFunction g_origWorld = nullptr, g_origViewBuild = nullptr, g_origFog = nullptr,
-                                   g_origStaticBatch = nullptr, g_origStaticSingle = nullptr, g_origSkinned = nullptr,
+                                   g_origWeapon = nullptr, g_origStaticBatch = nullptr, g_origStaticSingle = nullptr, g_origSkinned = nullptr,
                                    g_origSkinnedFaded = nullptr, g_origLimiter = nullptr, g_origKick = nullptr;
 
     // Every hook reads on entry only: the guest can yield inside the originals (kz_guest_call.h).
@@ -360,7 +367,7 @@ namespace
     void viewBuild(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kzAddrs().viewBuild && getRegU32(ctx, 31) == kzAddrs().viewBuildFromWorld)
-            g_recorder->viewBuilt(rdram);
+            g_recorder->viewBuilt(Guest(rdram));
         g_origViewBuild(rdram, ctx, rt);
     }
 
@@ -377,14 +384,22 @@ namespace
         g_origFog(rdram, ctx, rt);
     }
 
+    void weapon(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kzAddrs().viewmodel)
+            g_recorder->weapon();
+        g_origWeapon(rdram, ctx, rt);
+    }
+
     void staticBatch(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kStaticBatch)
         {
             const uint32_t resource = getRegU32(ctx, 4), entries = getRegU32(ctx, 6), indices = getRegU32(ctx, 7);
             const uint32_t count = getRegU32(ctx, 8);
-            for (uint32_t i = 0; count > 1u && i < std::min(count, kMaxMeshes); ++i) // 1: counted by staticSingle
-                g_recorder->mesh(rdram, StaticMesh, resource, entries + readWord(rdram, indices + i * 4u) * kRenderEntrySize);
+            const Guest guest(rdram);
+            for (uint32_t i = 0; count > 1u && i < std::min(count, kMaxDraws); ++i) // 1: counted by staticSingle
+                g_recorder->draw(guest, StaticMesh, resource, entries + guest.word(indices + i * 4u) * kRenderEntrySize);
         }
         g_origStaticBatch(rdram, ctx, rt);
     }
@@ -392,21 +407,21 @@ namespace
     void staticSingle(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kStaticSingle)
-            g_recorder->mesh(rdram, StaticMesh, getRegU32(ctx, 4), getRegU32(ctx, 6));
+            g_recorder->draw(Guest(rdram), StaticMesh, getRegU32(ctx, 4), getRegU32(ctx, 6));
         g_origStaticSingle(rdram, ctx, rt);
     }
 
     void skinned(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kSkinned)
-            g_recorder->mesh(rdram, SkinnedMesh, getRegU32(ctx, 4), getRegU32(ctx, 6));
+            g_recorder->draw(Guest(rdram), SkinnedMesh, getRegU32(ctx, 4), getRegU32(ctx, 6));
         g_origSkinned(rdram, ctx, rt);
     }
 
     void skinnedFaded(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kSkinnedFaded && getRegU32(ctx, 31) != kSkinnedFadedFromSkinned)
-            g_recorder->mesh(rdram, SkinnedMesh, getRegU32(ctx, 4), getRegU32(ctx, 6));
+            g_recorder->draw(Guest(rdram), SkinnedMesh, getRegU32(ctx, 4), getRegU32(ctx, 6));
         g_origSkinnedFaded(rdram, ctx, rt);
     }
 
@@ -415,14 +430,14 @@ namespace
     void limiter(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kzAddrs().frameLimiter)
-            g_recorder->complete(rdram, readWord(rdram, kzAddrs().bufferIndex), nowNs());
+            g_recorder->complete(Guest(rdram), Guest(rdram).word(kzAddrs().bufferIndex), nowNs());
         g_origLimiter(rdram, ctx, rt);
     }
 
     void kick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kzAddrs().kick)
-            if (Snapshot *frame = g_recorder->take(readWord(rdram, kzAddrs().bufferIndex)))
+            if (Snapshot *frame = g_recorder->take(Guest(rdram).word(kzAddrs().bufferIndex)))
                 g_channel.send(*frame);
         g_origKick(rdram, ctx, rt);
     }
@@ -453,7 +468,7 @@ void kzBridgeInstall(PS2Runtime &runtime)
     g_recorder = std::make_unique<Recorder>();
     const KzAddrs &a = kzAddrs();
     const bool ok = hook(runtime, a.world, &world, g_origWorld) && hook(runtime, a.viewBuild, &viewBuild, g_origViewBuild) &&
-                    hook(runtime, kz_hook::FogParams, &fog, g_origFog) &&
+                    hook(runtime, kz_hook::FogParams, &fog, g_origFog) && hook(runtime, a.viewmodel, &weapon, g_origWeapon) &&
                     hook(runtime, kStaticBatch, &staticBatch, g_origStaticBatch) &&
                     hook(runtime, kStaticSingle, &staticSingle, g_origStaticSingle) &&
                     hook(runtime, kSkinned, &skinned, g_origSkinned) &&
@@ -478,7 +493,8 @@ int kzBridgeSelfTest()
     check(hashPointer(0x00AED1E0u) == 0xBC644007u && hashPointer(0x01057020u) == 0x4E6E200Au, "pointer hash");
 
     // A small guest memory with two files and three meshes.
-    std::vector<uint8_t> ram(kRamSize);
+    std::vector<uint8_t> ram(Guest::kRamSize);
+    const Guest guest(ram.data());
     const auto put = [&](uint32_t address, const auto &data) { std::memcpy(ram.data() + address, &data, sizeof(data)); };
     constexpr uint32_t manager = 0x00200000u, table = 0x00210000u, mask = 7u, files = 0x00220000u, pairs = 0x00230000u;
     put(kResourceManagerPtr, manager);
@@ -498,7 +514,7 @@ int kzBridgeSelfTest()
         static uint32_t next = pairs;
         const uint32_t count = static_cast<uint32_t>(places.size());
         uint32_t slot = hashPointer(resource) & mask;
-        while (readWord(ram.data(), table + slot * 0x1Cu))
+        while (guest.word(table + slot * 0x1Cu))
             slot = (slot + 1u) & mask;
         const uint32_t entry[7] = {0x80000000u, resource, hashPointer(resource), 8u, count, count, next};
         put(table + slot * 0x1Cu, entry);
@@ -522,18 +538,18 @@ int kzBridgeSelfTest()
 
     Recorder recorder;
     recorder.world(camera); // a frame that the frame limiter never saw
-    recorder.mesh(ram.data(), StaticMesh, rock, entry);
+    recorder.draw(guest, StaticMesh, rock, entry);
     recorder.world(camera);
-    recorder.viewBuilt(ram.data());
+    recorder.viewBuilt(guest);
     recorder.fog({1u, 10.0f, 200.0f, 0.0f, 0.5f, 0x80112233u});
-    recorder.mesh(ram.data(), StaticMesh, rock, entry);
-    recorder.mesh(ram.data(), SkinnedMesh, rifle, entry);
-    recorder.mesh(ram.data(), StaticMesh, shared, entry);
-    recorder.mesh(ram.data(), StaticMesh, unknown, 0u); // neither the resource nor the matrix can be found
+    recorder.draw(guest, StaticMesh, rock, entry);
+    recorder.draw(guest, SkinnedMesh, rifle, entry);
+    recorder.draw(guest, StaticMesh, shared, entry);
+    recorder.draw(guest, StaticMesh, unknown, 0u); // neither the resource nor the matrix can be found
     recorder.world(camera + 0x100u); // a second player
-    recorder.viewBuilt(ram.data());
-    recorder.mesh(ram.data(), StaticMesh, rock, entry);
-    recorder.complete(ram.data(), 0u, 5u);
+    recorder.viewBuilt(guest);
+    recorder.draw(guest, StaticMesh, rock, entry);
+    recorder.complete(guest, 0u, 5u);
     check(!recorder.take(1u), "a frame belongs to its command buffer");
     Snapshot *frame = recorder.take(0u);
     check(frame && !recorder.take(0u), "a frame is taken once");
@@ -548,15 +564,199 @@ int kzBridgeSelfTest()
     check(frame->fog.on && frame->fog.end == 200.0f && frame->fog.colour == 0x80112233u, "fog");
     check(frame->fileCount == 2u && std::strcmp(frame->files[1], names[1]) == 0, "file names");
     const auto at = [&](uint32_t i, uint32_t file, uint32_t offset)
-    { return frame->meshes[i].file == file && frame->meshes[i].offset == offset; };
-    check(frame->meshCount == 4u && at(0, 1u, 0x1000u) && at(1, 0u, 0x2000u), "meshes are found in their files");
+    { return frame->draws[i].file == file && frame->draws[i].offset == offset; };
+    check(frame->drawCount == 4u && at(0, 1u, 0x1000u) && at(1, 0u, 0x2000u), "meshes are found in their files");
     check(at(2, 1u, 0x4000u), "the level's file is preferred");
-    check(at(3, kNoFile, 0u) && frame->meshes[3].matrix[0] == 0.0f, "unknown mesh");
-    check(frame->meshes[1].kind == SkinnedMesh && frame->meshes[1].matrix[15] == 115.0f, "mesh kind and matrix");
+    check(at(3, kNone, 0u) && frame->draws[3].matrix[0] == 0.0f, "unknown mesh");
+    check(frame->draws[1].kind == SkinnedMesh && frame->draws[1].matrix[15] == 115.0f, "mesh kind and matrix");
 
-    recorder.complete(ram.data(), 1u, 6u);
-    const Snapshot *empty = recorder.take(1u);
-    check(empty && empty->flags == 0u && empty->meshCount == 0u && empty->camera.object == 0u, "frames start empty");
+    check(frame->objectCount == 0u && frame->draws[0].part == kNone, "no world, no objects");
+
+    // The world: a crate on a moving platform, and a soldier with a gun, both drawn at a lower level of detail. Close up, the
+    // soldier's body is a group.
+    constexpr uint32_t world = 0x00500000u, bins = 0x00501000u, code = 0x00502000u, vtables = 0x00503000u;
+    put(0x0055F0F8u, world);
+    put(world + 0x20u, 3u);
+    put(world + 0x28u, world + 0x100u);
+    uint32_t classes = 0;
+    // Makes a vtable whose class function returns this class.
+    const auto addClass = [&](uint32_t classInfo)
+    {
+        const uint32_t function = code + classes * 0x10u, vtable = vtables + classes * 0x100u;
+        ++classes;
+        const uint32_t high = (classInfo + 0x8000u) >> 16;
+        const uint32_t instructions[] = {0x3C020000u | high, 0x03E00008u, 0x24420000u | (classInfo & 0xFFFFu)};
+        put(function, instructions);
+        put(vtable + 0x14u, function);
+        return vtable;
+    };
+    const auto addManager = [&](uint32_t index, uint32_t vtable, uint32_t object)
+    {
+        const uint32_t manager = world + 0x200u + index * 0x100u, bin = bins + index * 0x100u;
+        put(world + 0x100u + index * 4u, manager);
+        put(manager, vtable);
+        put(manager + 0x10u, 1u);
+        put(manager + 0x18u, bin);
+        const uint32_t entry[] = {0u, 1u, 1u, bin + 0x10u};
+        put(bin, entry);
+        put(bin + 0x10u, object);
+    };
+    const auto matrix = [](float x, float y, float z)
+    { return Matrix{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {x, y, z, 1}}}; };
+
+    constexpr uint32_t crate = 0x00510000u, platform = 0x00511000u, crateModel = 0x00512000u, crateFar = 0x00512100u;
+    addManager(0u, 0x00520B08u, crate);
+    put(crate, addClass(0x00583020u));
+    put(crate + 0x08u, platform);
+    put(crate + 0x14u, 1u);
+    put(crate + 0x20u, matrix(1, 2, 3));
+    put(platform + 0x20u, matrix(10, 20, 30));
+    put(crate + 0xC4u, crateModel);
+    const auto addLods = [&](uint32_t model, uint32_t vtable, uint32_t list, uint32_t highest, uint32_t lowest)
+    {
+        put(model, vtable);
+        put(model + list, 2u);
+        put(model + list + 8u, model + 0x80u);
+        put(model + 0x80u, highest);
+        put(model + 0x84u, lowest);
+    };
+    addLods(crateModel, 0x0053ABB0u, 0x20u, rock, crateFar);
+
+    constexpr uint32_t soldier = 0x00520000u, controller = 0x00521000u, body = 0x00522000u, bodyFar = 0x00522100u;
+    constexpr uint32_t gun = 0x00523000u, pose = 0x00524000u, skeleton = 0x00525000u, letters = 0x00526000u;
+    addManager(1u, 0x00528068u, soldier);
+    put(soldier, addClass(0x00562080u));
+    put(0x00562080u + 0x10u, 0x00562500u); // its base class
+    put(soldier + 0x14u, 1u);
+    put(soldier + 0x20u, matrix(100, 0, 0));
+    put(soldier + 0x104u, controller);
+    put(soldier + 0x4F4u, 1u);
+    constexpr uint32_t bodyNear = 0x00522200u;
+    addLods(body, 0x0053B8E8u, 0x24u, bodyNear, bodyFar);
+    put(bodyNear, 0x00538210u);
+    put(bodyNear + 0x3Cu, 1u);
+    put(bodyNear + 0x44u, bodyNear + 0x80u);
+    put(bodyNear + 0x80u, shared);
+    for (const uint32_t mesh : {shared, bodyFar})
+    {
+        put(mesh, 0x0053BAC8u);
+        put(mesh + 0x20u, skeleton);
+    }
+    put(controller + 0x24u, body);
+    put(controller + 0x28u, 1u);
+    put(controller + 0x30u, controller + 0x800u);
+    put(controller + 0x800u, gun);
+    put(controller + 0x3Cu, 1u);
+    put(controller + 0x74u, pose);
+    put(controller + 0x78u, 2u);
+    put(controller + 0x7Cu, skeleton);
+    put(pose, matrix(0, 0, 1));
+    put(pose + 0x40u, matrix(0, 5, 1));
+    put(skeleton + 0x3Cu, skeleton + 0x100u);
+    put(skeleton + 0x107u, uint8_t{2});
+    put(skeleton + 0x120u, skeleton + 0x200u);
+    const char *boneNames[] = {"root", "gun_bone"};
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        put(skeleton + 0x200u + i * 0x20u + 0x0Cu, letters + i * 0x40u);
+        std::strcpy(reinterpret_cast<char *>(ram.data() + letters + i * 0x40u), boneNames[i]);
+    }
+    put(gun, 0x00539338u);
+    put(gun + 0x24u, rifle);
+    put(gun + 0x30u, matrix(0, 0, 0.5f));
+    put(gun + 0x70u, letters + 0x100u);
+    std::strcpy(reinterpret_cast<char *>(ram.data() + letters + 0x110u), "Gun_Bone");
+    for (const uint32_t mesh : {rock, crateFar, rifle})
+        put(mesh, 0x0053AEE0u);
+
+    constexpr uint32_t flash = 0x00530000u;
+    addManager(2u, 0x00530CB0u, flash);
+    put(flash, addClass(0x00583710u));
+    put(flash + 0x14u, 1u);
+    put(flash + 0x20u, matrix(7, 8, 9));
+    put(flash + 0xA0u, 4.0f);
+    put(flash + 0xA4u, 0xFF102030u);
+    put(flash + 0xA8u, 2.0f);
+
+    constexpr uint32_t crateEntry = 0x00540000u, soldierEntry = 0x00540080u;
+    put(crateEntry + 0x10u, matrix(11, 22, 33));
+    put(soldierEntry + 0x10u, matrix(100, 0, 0));
+    put(soldierEntry + 0x74u, pose);
+    recorder.world(camera);
+    recorder.viewBuilt(guest);
+    recorder.draw(guest, StaticMesh, crateFar, crateEntry);
+    recorder.draw(guest, SkinnedMesh, bodyFar, soldierEntry);
+    recorder.weapon();
+    recorder.draw(guest, StaticMesh, rock, soldierEntry); // the crate's mesh, but somewhere else
+    recorder.complete(guest, 1u, 6u);
+    frame = recorder.take(1u);
+    check(frame && frame->objectCount == 2u && frame->partCount == 3u && frame->lightCount == 1u, "objects and lights");
+    if (!frame)
+        return failures;
+    check(frame->objects[0].address == crate && frame->objects[0].kind == StaticObject && frame->objects[0].partCount == 1u &&
+              frame->objects[1].address == soldier && frame->objects[1].kind == ActorObject &&
+              frame->objects[1].firstPart == 1u && frame->objects[1].partCount == 2u,
+          "what the objects are");
+    const auto isAt = [&](uint32_t part, uint32_t resource, float x, float y, float z)
+    {
+        const Mesh &mesh = frame->parts[part];
+        return mesh.resource == resource && mesh.matrix[12] == x && mesh.matrix[13] == y && mesh.matrix[14] == z;
+    };
+    check(isAt(0, rock, 11, 22, 33) && frame->parts[0].file == 1u && frame->parts[0].offset == 0x1000u, "things on things");
+    check(isAt(1, shared, 100, 0, 0) && isAt(2, rifle, 100, 5, 1.5f), "what a bone holds");
+    const Mesh &skin = frame->parts[1];
+    check(skin.boneCount == 2u && frame->bones[skin.firstBone + 1u].rows[3][1] == 5.0f &&
+              frame->bones[skin.firstBone].rows[0][0] == 1.0f && frame->parts[2].boneCount == 0u,
+          "pose");
+    check(frame->draws[0].part == 0u && frame->draws[1].part == 1u && frame->draws[2].part == kNone && frame->draws[1].boneCount == 2u,
+          "drawn meshes know their part");
+    check(!frame->draws[1].flags && frame->draws[2].flags == WithWeapon, "what is drawn with the weapon");
+    const Light &light = frame->lights[0];
+    check(light.position[1] == 8.0f && light.range == 4.0f && light.intensity == 2.0f && light.colour == 0xFF102030u, "light");
+
+    recorder.complete(guest, 0u, 6u);
+    const Snapshot *empty = recorder.take(0u);
+    check(empty && empty->flags == 0u && empty->drawCount == 0u && empty->objectCount == 0u && empty->boneCount == 0u &&
+              empty->camera.object == 0u,
+          "frames start empty");
+
+    // The soldier has a head, and another one for talking.
+    constexpr uint32_t person = 0x00560000u, face = 0x00561000u, talkingFace = 0x00562000u;
+    put(soldier + 0x160u, person);
+    put(person, addClass(0x00562480u));
+    put(person + 0x34u, face);
+    put(person + 0x38u, talkingFace);
+    for (const uint32_t mesh : {face, talkingFace})
+        put(mesh, 0x0053BAC8u);
+    put(soldier + 0x110u, 4.0f); // its distance
+    const auto hasHead = [&](uint32_t head)
+    {
+        recorder.world(camera);
+        recorder.viewBuilt(guest);
+        recorder.complete(guest, 0u, 7u);
+        const Snapshot *now = recorder.take(0u);
+        return now && now->partCount == 4u && now->parts[3].resource == head;
+    };
+    const bool isSilent = hasHead(face);
+    put(soldier + 0x2A4u, 1u); // what it says
+    const bool talks = hasHead(talkingFace);
+    put(soldier + 0x110u, 5.0f);
+    check(isSilent && talks && hasHead(face), "heads");
+
+    // The soldier dies, and the crate is there twice.
+    put(soldier + 0x484u, 0x00550000u); // its body
+    const uint32_t crates[] = {0u, 2u, 2u, bins + 0x10u, crate, crate};
+    put(bins, crates);
+    recorder.world(camera);
+    recorder.viewBuilt(guest);
+    for (int i = 0; i < 3; ++i)
+        recorder.draw(guest, StaticMesh, crateFar, crateEntry);
+    recorder.complete(guest, 0u, 7u);
+    const Snapshot *later = recorder.take(0u);
+    check(later && later->objectCount == 2u && later->objects[1].address == crate, "the dead are left out");
+    check(later && later->drawCount == 3u && later->draws[1].part != later->draws[2].part && later->draws[0].part != kNone &&
+              later->draws[1].part != kNone && later->draws[2].part != kNone,
+          "two things in the same place");
 
     std::vector<uint64_t> shared64(kMappingSize / sizeof(uint64_t) + 1u);
     initialise(shared64.data());
@@ -567,7 +767,9 @@ int kzBridgeSelfTest()
     const auto *slots = reinterpret_cast<const Snapshot *>(reinterpret_cast<const uint8_t *>(shared64.data()) + sizeof(Header));
     check(header.latest.load() == 4u && slots[1].lock.load() == 8u && slots[1].sequence == 4u && slots[2].sequence == 2u,
           "the newest frame replaces the oldest");
-    check(slots[1].sentAt == 7u && slots[1].gsFrame == 9u && slots[1].meshCount == 4u && slots[1].meshes[3].file == kNoFile,
+    check(slots[1].sentAt == 7u && slots[1].gsFrame == 9u && slots[1].draws[2].part == kNone && slots[1].partCount == 3u &&
+              slots[1].parts[2].resource == rifle && slots[1].bones[skin.firstBone + 1u].rows[3][1] == 5.0f &&
+              slots[1].lights[0].range == 4.0f,
           "published contents");
     return failures;
 }
