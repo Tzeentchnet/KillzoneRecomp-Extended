@@ -18,7 +18,7 @@
 namespace kz_bridge
 {
     inline constexpr uint32_t kMagic = 0x52425A4Bu; // "KZBR"
-    inline constexpr uint32_t kVersion = 7;
+    inline constexpr uint32_t kVersion = 8;
     inline constexpr uint32_t kSlots = 3;
     inline constexpr uint32_t kMaxFiles = 128;
     inline constexpr uint32_t kFileNameSize = 96;
@@ -113,6 +113,7 @@ namespace kz_bridge
         WithWeapon = 1u << 0, // of a drawn mesh: it was drawn through the lens of the first-person weapon, such as its muzzle flash
         BlankFace = 1u << 1,  // of a part: a face that can have expressions, but without one. When the game draws the character, it draws a
                               // shape with normals in its place
+        OnScreen = 1u << 2,   // of a drawn mesh: it is flat on the screen, such as the scope of a rifle, and not in the world
     };
 
     // A mesh resource in the world: one that was drawn, or a part of an object. (file, offset) is where its packets start
@@ -127,7 +128,9 @@ namespace kz_bridge
         uint32_t boneCount;
         uint32_t part;    // of a drawn mesh: the index in Snapshot::parts of what it shows, at any level of detail, or kNone
         uint32_t flags;
-        float matrix[16]; // object to world, rows as in the game's memory
+        // Object to world, rows as in the game's memory. With OnScreen, it is object to screen: x goes from -1 (left) to 1 (right),
+        // z from -1 (bottom) to 1 (top), and y is the depth.
+        float matrix[16];
     };
 
     // Takes a point from a bone's space to the object's: x * rows[0] + y * rows[1] + z * rows[2] + rows[3].

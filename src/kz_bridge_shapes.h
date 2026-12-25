@@ -58,6 +58,9 @@ namespace kz_bridge
 
     // The camera that the game has set up for drawing. False if it draws flat things.
     bool readCamera(const Guest &guest, Camera &out);
+    // If the game draws meshes flat onto the screen, `matrix` from an object to the world becomes the one to the screen: see
+    // OnScreen. Otherwise false, and nothing changes.
+    bool projectToScreen(const Guest &guest, float (&matrix)[16]);
 
     int shapesSelfTest();
 

@@ -241,6 +241,25 @@ namespace kz_bridge
         return true;
     }
 
+    bool projectToScreen(const Guest &guest, float (&matrix)[16])
+    {
+        float projection[16], view[16];
+        if (guest.word(kContext + 0x8Cu) == 0u || !guest.copy(kContext + 0x90u, projection, sizeof(projection)) ||
+            !guest.copy(kContext + 0xD0u, view, sizeof(view)))
+            return false;
+        // The divisor is the same everywhere, so nothing gets smaller with its distance.
+        if (projection[3] != 0.0f || projection[7] != 0.0f || projection[11] != 0.0f || projection[15] != 1.0f)
+            return false;
+        for (uint32_t row = 0; row < 4u; ++row)
+        {
+            Point point;
+            std::copy_n(matrix + row * 4u, 4, point.begin());
+            point = transform(projection, transform(view, point));
+            std::copy_n(point.begin(), 4, matrix + row * 4u);
+        }
+        return true;
+    }
+
     bool TextureWriter::describe(const Guest &guest, uint32_t texture, uint32_t palette, Texture &out)
     {
         if (!texture)
@@ -574,12 +593,11 @@ namespace kz_bridge
                 ++frame.dropped;
                 return;
             }
-            if (!m_isInPixels)
-                position = transform(toCamera, transform(toWorld, position));
+            // For flat things, the game does not use its matrices, which are still those of the last mesh.
             if (isFlat)
                 position = {screen.x(position[0]), screen.y(position[1]), 0.0f, 1.0f};
             else
-                position = fromCamera(position);
+                position = fromCamera(transform(toCamera, transform(toWorld, position)));
             std::copy_n(position.begin(), 3, vertex.position);
             if (batch.normal.address && !isFlat)
             {
@@ -971,8 +989,26 @@ namespace kz_bridge
                   camera.forward[0] == -1.0f && camera.right[1] == 1.0f && isNear(camera.nearPlane, 0.4f) && isNear(camera.farPlane, 2.0f) &&
                   isNear(camera.verticalFov, 53.13f) && isNear(camera.aspect, 4.0f / 3.0f),
               "camera of a menu");
+        float matrix[16] = {2, 0, 0, 0, 0, 1, 0, 0, 0, 0, -3, 0, 0, 0, 0, 1};
+        check(!projectToScreen(guest, matrix) && matrix[0] == 2.0f, "a camera shows the world");
+        // 640x448 pixels with the origin in the middle, and a mesh that is upside down.
+        const float parallel[16] = {2.0f / 640, 0, 0, 0, 0, 1, 0, 0, 0, 0, -2.0f / 448, 0, 0.25f, 0, -0.5f, 1};
+        const float upright[16] = {1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        put(kContext + 0x90u, parallel);
+        put(kContext + 0xD0u, upright);
+        check(!readCamera(guest, camera), "no camera for flat meshes");
+        check(projectToScreen(guest, matrix) && isNear(matrix[0], 4.0f / 640) && matrix[5] == -1.0f && isNear(matrix[10], 6.0f / 448) &&
+                  matrix[12] == 0.25f && matrix[13] == 0.0f && matrix[14] == -0.5f && matrix[15] == 1.0f,
+              "from a mesh to the screen");
         put(kContext + 0x8Cu, 0u);
-        check(!readCamera(guest, camera), "no camera in 2D");
+        check(!readCamera(guest, camera) && !projectToScreen(guest, matrix), "no camera in 2D");
+        put(kContext + 0x110u, Matrix{8, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+        batch({{0, 0, 0.5f}, {0, 448, 0.5f}, {512, 0, 0.5f}}, true);
+        const Vertex *afterMesh = frame->vertices + frame->vertexCount;
+        draw(3u, 0xE1u, references, 3u, false);
+        check(frame->shapeCount == 4u && frame->shapes[3].pass == ScreenShape && afterMesh[0].position[0] == -1.0f &&
+                  afterMesh[0].position[1] == 1.0f && afterMesh[1].position[1] == -1.0f && afterMesh[2].position[0] == 1.0f,
+              "2D after a mesh");
 
         // Text: one letter behind another texture's packets.
         constexpr uint32_t text = 0x00260000u;

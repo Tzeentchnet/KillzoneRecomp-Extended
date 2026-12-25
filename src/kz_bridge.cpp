@@ -44,6 +44,8 @@
 //     0x400D18 one skinned mesh (a2 entry, bone matrices at +0x74, skeleton at +0x20 of the resource); faded ones go on to
 //     0x4018A0, which can also be called on its own
 //   A render entry's light is at the address in +0x68: the colours from -X, +X, -Y, +Y, -Z and +Z.
+//   0x4787D0 draws the scope of a rifle as such a mesh, but first sets a projection without perspective in the render context
+//   (kz_bridge_shapes.cpp).
 //   Resource manager *0x559170: which file every loaded resource came from (findMesh). It only knows the streams.
 //   The menus' own models are in a Core file without a stream. 0x184D60 loads such a file, and for each mesh in it calls
 //   0x4002F8 (skinned) or 0x3F2398 (static): a0 resource, a1 archive, object ID at +0x98 of the caller's stack. Bit 2 of
@@ -257,8 +259,8 @@ namespace
             out.kind = kind;
             out.resource = resource;
             out.file = out.part = kNone;
-            out.flags = m_isWeapon ? WithWeapon : 0u;
             guest.copy(entry + 0x10u, out.matrix, sizeof(out.matrix));
+            out.flags = projectToScreen(guest, out.matrix) ? OnScreen : m_isWeapon ? WithWeapon : 0u;
             if (kind == SkinnedMesh)
             {
                 out.firstBone = frame.boneCount;
