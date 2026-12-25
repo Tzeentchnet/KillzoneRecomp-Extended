@@ -16,12 +16,14 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,7 +43,11 @@
 //     0x3F4228 one static mesh (a2 entry)
 //     0x400D18 one skinned mesh (a2 entry, bone matrices at +0x74, skeleton at +0x20 of the resource); faded ones go on to
 //     0x4018A0, which can also be called on its own
-//   Resource manager *0x559170: which file every loaded resource came from (findMesh).
+//   A render entry's light is at the address in +0x68: the colours from -X, +X, -Y, +Y, -Z and +Z.
+//   Resource manager *0x559170: which file every loaded resource came from (findMesh). It only knows the streams.
+//   The menus' own models are in a Core file without a stream. 0x184D60 loads such a file, and for each mesh in it calls
+//   0x4002F8 (skinned) or 0x3F2398 (static): a0 resource, a1 archive, object ID at +0x98 of the caller's stack. Bit 2 of
+//   archive +0x3C is set while an object comes from the stream. *(*(archive +0x18) +0x10) is the name of the Core file.
 //   Objects, seen or not: kz_bridge_objects.cpp.
 //   Everything without a mesh, such as particles, the HUD, menus and text (kz_bridge_shapes.cpp):
 //     0x3416D0 a material is set up (a0 material, a1 its layers in use, a2 where their textures go)
@@ -81,6 +87,9 @@ namespace
     constexpr uint32_t kBlurPicture = 0x0015F4D8u;
     constexpr uint32_t kLoading = 0x001B4768u;
     constexpr uint32_t kBuiltBufferIndex = 0x0055A6B0u;
+    constexpr uint32_t kReadStatic = 0x003F2398u;
+    constexpr uint32_t kReadSkinned = 0x004002F8u;
+    constexpr uint32_t kReadFromArchive = 0x001853CCu; // return address of the call that loads an object of a file
 
     // The game's hash of a pointer.
     uint32_t hashPointer(uint32_t p)
@@ -130,6 +139,49 @@ namespace
         return place;
     }
 
+    // The meshes that the game has loaded from a Core file itself, not from its stream.
+    class CoreMeshes
+    {
+    public:
+        void loaded(const Guest &guest, uint32_t resource, uint32_t archive, uint32_t id)
+        {
+            m_places.erase(resource); // what was at this address before
+            if (guest.word(archive + 0x3Cu) & 4u)
+                return;
+            std::array<char, kFileNameSize> name;
+            const uint32_t text = guest.word(guest.word(archive + 0x18u) + 0x10u);
+            if (!text || !guest.copy(text + 0x10u, name.data(), kFileNameSize))
+                return;
+            name.back() = '\0';
+            const auto same = [&](const auto &other) { return std::strcmp(other.data(), name.data()) == 0; };
+            const auto known = std::find_if(m_names.begin(), m_names.end(), same);
+            m_places[resource] = {static_cast<uint32_t>(known - m_names.begin()), id};
+            if (known == m_names.end())
+                m_names.push_back(name);
+        }
+
+        // Adds the files to those of the frame. Returns the index of the first one.
+        uint32_t addFiles(Snapshot &frame) const
+        {
+            const uint32_t first = frame.fileCount;
+            for (const auto &name : m_names)
+                if (frame.fileCount < kMaxFiles)
+                    std::copy(name.begin(), name.end(), frame.files[frame.fileCount++]);
+            return first;
+        }
+
+        // `offset` is the mesh's object ID.
+        Place find(uint32_t resource) const
+        {
+            const auto place = m_places.find(resource);
+            return place == m_places.end() ? Place{} : place->second;
+        }
+
+    private:
+        std::vector<std::array<char, kFileNameSize>> m_names;
+        std::unordered_map<uint32_t, Place> m_places; // by resource
+    };
+
     // Collects one frame. Everything runs on the game thread.
     class Recorder
     {
@@ -144,6 +196,10 @@ namespace
         // The game starts to draw the world from this camera. It does not in menus, and once for each player in split screen.
         void world(uint32_t camera)
         {
+            // After loading and after a menu, the game sets the camera once more before it draws anything. It always sets the fog
+            // when it draws.
+            if (m_views == 1 && !(m_building->flags & HasFog))
+                m_views = 0;
             if (++m_views == 1)
                 m_camera = camera;
         }
@@ -194,6 +250,8 @@ namespace
                 ++frame.dropped;
                 return;
             }
+            if ((frame.flags & HasModels) && frame.drawCount == 0)
+                guest.copy(guest.word(entry + 0x68u), frame.modelLight, sizeof(frame.modelLight));
             Mesh &out = frame.draws[frame.drawCount++];
             out = {};
             out.kind = kind;
@@ -210,6 +268,7 @@ namespace
         }
 
         ShapeReader &shapes() { return m_shapes; }
+        CoreMeshes &coreMeshes() { return m_coreMeshes; }
 
         void shape(const Guest &guest, uint32_t vertices)
         {
@@ -287,9 +346,14 @@ namespace
                 m_objects.read(guest, frame, m_weaponView);
             const uint32_t manager = guest.word(kResourceManagerPtr);
             const uint32_t levelFile = readFiles(guest, manager, frame);
+            // A menu over a level that is paused has no models.
+            const bool isMenu = (frame.flags & HasModels) || (!(frame.flags & HasCamera) && frame.fileCount == 0);
+            const uint32_t coreFile = isMenu ? m_coreMeshes.addFiles(frame) : 0u;
             const auto locate = [&](Mesh &mesh)
             {
-                const Place place = findMesh(guest, manager, levelFile, mesh.resource);
+                Place place = findMesh(guest, manager, levelFile, mesh.resource);
+                if (isMenu && place.file == kNone && (place = m_coreMeshes.find(mesh.resource)).file != kNone)
+                    place.file += coreFile;
                 mesh.file = place.file < frame.fileCount ? place.file : kNone;
                 mesh.offset = place.offset;
             };
@@ -352,6 +416,7 @@ namespace
             frame.camera = {};
             frame.fog = {};
             frame.weapon = {};
+            std::memset(frame.modelLight, 0, sizeof(frame.modelLight));
             m_views = 0;
             m_weaponView = 0;
             m_isWeapon = m_isCapture = false;
@@ -380,6 +445,7 @@ namespace
 
         ObjectReader m_objects;
         ShapeReader m_shapes;
+        CoreMeshes m_coreMeshes;
         std::unique_ptr<Snapshot> m_building;
         std::unique_ptr<Snapshot> m_complete[2]; // by command buffer
         bool m_valid[2] = {false, false};
@@ -541,7 +607,8 @@ namespace
                                    g_origEnd = nullptr, g_origUseTextures = nullptr, g_origText = nullptr, g_origEndScene = nullptr,
                                    g_origKick = nullptr, g_origGrade = nullptr, g_origGlow = nullptr, g_origFrameBlend = nullptr,
                                    g_origLensBlur = nullptr, g_origCapture = nullptr, g_origMovie = nullptr, g_origCopyPicture = nullptr,
-                                   g_origBlurPicture = nullptr, g_origLoading = nullptr;
+                                   g_origBlurPicture = nullptr, g_origLoading = nullptr, g_origReadStatic = nullptr,
+                                   g_origReadSkinned = nullptr;
 
     // Almost every hook reads on entry only: the guest can yield inside the originals (kz_guest_call.h).
     void world(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
@@ -739,6 +806,27 @@ namespace
         g_origLoading(rdram, ctx, rt);
     }
 
+    void meshLoaded(uint8_t *rdram, R5900Context *ctx)
+    {
+        const Guest guest(rdram);
+        if (getRegU32(ctx, 31) == kReadFromArchive)
+            g_recorder->coreMeshes().loaded(guest, getRegU32(ctx, 4), getRegU32(ctx, 5), guest.word(getRegU32(ctx, 29) + 0x98u));
+    }
+
+    void readStatic(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kReadStatic)
+            meshLoaded(rdram, ctx);
+        g_origReadStatic(rdram, ctx, rt);
+    }
+
+    void readSkinned(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kReadSkinned)
+            meshLoaded(rdram, ctx);
+        g_origReadSkinned(rdram, ctx, rt);
+    }
+
     bool hook(PS2Runtime &rt, uint32_t address, PS2Runtime::RecompiledFunction fn, PS2Runtime::RecompiledFunction &orig)
     {
         orig = rt.hasFunction(address) ? rt.lookupFunction(address) : nullptr;
@@ -781,6 +869,8 @@ void kzBridgeInstall(PS2Runtime &runtime, SDL_Window *window)
                     hook(runtime, kMovie, &movie, g_origMovie) &&
                     hook(runtime, kCopyPicture, &copyPicture, g_origCopyPicture) &&
                     hook(runtime, kBlurPicture, &blurPicture, g_origBlurPicture) && hook(runtime, kLoading, &loading, g_origLoading) &&
+                    hook(runtime, kReadStatic, &readStatic, g_origReadStatic) &&
+                    hook(runtime, kReadSkinned, &readSkinned, g_origReadSkinned) &&
                     hook(runtime, kEndScene, &endScene, g_origEndScene) && hook(runtime, a.kick, &kick, g_origKick);
     std::printf("[kz] bridge: %s \"%s\"\n", ok ? "publishing as" : "FAILED to install the hooks for", name.c_str());
 }
@@ -1095,5 +1185,63 @@ int kzBridgeSelfTest()
     recorder.complete(guest, 0u, 5u);
     frame = recorder.take(0u);
     check(frame && frame->captures == 1u, "kept pictures are counted");
+
+    // A menu loads its models from a Core file. One of them is at the address of a mesh that a level streams in later.
+    constexpr uint32_t archive = 0x00570000u, coreName = 0x00571000u, colours = 0x00573000u;
+    const char *core = "cache:Lumps/MenuScript.FrontEnd.core";
+    put(archive + 0x18u, archive + 0x100u);
+    put(archive + 0x110u, coreName);
+    std::strcpy(reinterpret_cast<char *>(ram.data() + coreName + 0x10u), core);
+    recorder.coreMeshes().loaded(guest, unknown, archive, 0x00542264u);
+    recorder.coreMeshes().loaded(guest, crateFar, archive, 0x005427EAu);
+    put(manager + 0x28u, 0u);
+    recorder.complete(guest, 0u, 5u);
+    frame = recorder.take(0u);
+    check(frame && frame->flags == 0u && frame->fileCount == 1u && std::strcmp(frame->files[0], core) == 0, "Core files are listed in advance");
+    put(manager + 0x28u, files);
+    recorder.complete(guest, 0u, 5u);
+    frame = recorder.take(0u);
+    check(frame && frame->flags == 0u && frame->fileCount == 2u, "a menu over a level needs no Core files");
+
+    std::vector<uint8_t> scratchpad(PS2_SCRATCHPAD_SIZE);
+    const Guest menu(ram.data(), scratchpad.data());
+    const uint32_t is3D = 1u;
+    const Matrix projection = {{{1, 0, 0, 0}, {0, 1.25f, 0, 1}, {0, 0, 2, 0}, {0, -0.5f, 0, 0}}};
+    std::memcpy(scratchpad.data() + 0x3A8Cu, &is3D, sizeof(is3D));
+    std::memcpy(scratchpad.data() + 0x3A90u, &projection, sizeof(projection));
+    put(crateEntry + 0x68u, colours);
+    put(entry + 0x68u, colours + 24u); // black
+    for (uint32_t i = 0; i < 24u; ++i)
+        put(colours + i, static_cast<uint8_t>(i));
+    recorder.draw(menu, StaticMesh, unknown, crateEntry);
+    recorder.draw(menu, StaticMesh, rock, entry); // the light of the first one counts
+    recorder.complete(menu, 0u, 5u);
+    frame = recorder.take(0u);
+    check(frame && frame->flags == HasModels && frame->drawCount == 2u && at(0, 2u, 0x00542264u) && at(1, 1u, 0x1000u), "models of a menu");
+    check(frame && frame->modelLight[0][1] == 1u && frame->modelLight[5][3] == 23u, "light of a menu's models");
+
+    put(archive + 0x3Cu, 4u);
+    recorder.coreMeshes().loaded(guest, unknown, archive, 0x00542264u);
+    recorder.draw(menu, StaticMesh, unknown, crateEntry);
+    recorder.complete(menu, 0u, 5u);
+    frame = recorder.take(0u);
+    check(frame && at(0, kNone, 0u), "a streamed mesh takes the place of a menu's");
+    recorder.world(camera);
+    recorder.viewBuilt(guest);
+    recorder.complete(guest, 0u, 5u);
+    frame = recorder.take(0u);
+    check(frame && frame->fileCount == 2u && frame->modelLight[5][3] == 0u, "a world has only its streams");
+
+    // The first frame of a level: the game sets a camera without drawing, and then draws from another one.
+    recorder.world(camera + 0x100u);
+    recorder.viewBuilt(guest);
+    recorder.world(camera);
+    recorder.viewBuilt(guest);
+    recorder.fog({});
+    recorder.draw(guest, StaticMesh, rock, entry);
+    recorder.complete(guest, 0u, 5u);
+    frame = recorder.take(0u);
+    check(frame && frame->flags == (HasCamera | HasFog) && frame->camera.object == camera && frame->drawCount == 1u,
+          "a camera without a picture does not count");
     return failures + shapesSelfTest() + inputSelfTest() + windowSelfTest();
 }

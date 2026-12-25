@@ -18,7 +18,7 @@
 namespace kz_bridge
 {
     inline constexpr uint32_t kMagic = 0x52425A4Bu; // "KZBR"
-    inline constexpr uint32_t kVersion = 6;
+    inline constexpr uint32_t kVersion = 7;
     inline constexpr uint32_t kSlots = 3;
     inline constexpr uint32_t kMaxFiles = 128;
     inline constexpr uint32_t kFileNameSize = 96;
@@ -116,7 +116,7 @@ namespace kz_bridge
     };
 
     // A mesh resource in the world: one that was drawn, or a part of an object. (file, offset) is where its packets start
-    // in that CoreStream on the disc.
+    // in that CoreStream on the disc. In a Core file (see Snapshot::files), offset is the mesh's object ID instead.
     struct Mesh
     {
         uint32_t kind;
@@ -241,7 +241,8 @@ namespace kz_bridge
 
     // Pixels and palette are in the ring at `start`, as the game's memory has them: in the order in which the console's
     // memory swizzles them, and palettes of 256 colours with entries 8-15 and 16-23 of every 32 swapped. The palette follows
-    // right after the pixels.
+    // right after the pixels. The picture of a movie is not like that: its columns are put together, and its alpha is 255, which
+    // the console uses for it instead of the 128 in memory.
     struct Texture
     {
         uint64_t start;  // counted from the first byte that was ever written
@@ -359,7 +360,12 @@ namespace kz_bridge
         // the picture of the last snapshot before this one, at half its size and a little blurred.
         uint32_t captures;
         uint32_t reserved;
-        char files[kMaxFiles][kFileNameSize]; // e.g. cache:Lumps/Level.7.1.beachhead.CoreStream, zero-terminated
+        // With HasModels: the light on all of them, from the sides -X, +X, -Y, +Y, -Z and +Z. Blue, green, red, alpha; 255 is 1.
+        uint8_t modelLight[6][4];
+        // The streams that the game has open, e.g. cache:Lumps/Level.7.1.beachhead.CoreStream, zero-terminated. In menus outside a
+        // level, the Core files with meshes that have no stream follow, e.g. cache:Lumps/MenuScript.FrontEnd.core. Those are listed
+        // as soon as the game has loaded them, before it shows a model from them.
+        char files[kMaxFiles][kFileNameSize];
         // Only as many as counted above are written.
         Mesh draws[kMaxDraws]; // what the game has drawn, in this order
         Object objects[kMaxObjects];
@@ -380,8 +386,9 @@ namespace kz_bridge
     static_assert(sizeof(Shape) == 44 && sizeof(Vertex) == 40 && sizeof(Layer) == 64 && sizeof(Texture) == 32 &&
                   sizeof(Effect) == 1044);
     static_assert(offsetof(Snapshot, camera) == 56 && offsetof(Snapshot, fog) == 124 && offsetof(Snapshot, weapon) == 148);
-    static_assert(offsetof(Snapshot, fileCount) == 156 && offsetof(Snapshot, files) == 208);
-    static_assert(offsetof(Snapshot, draws) == 208 + kMaxFiles * kFileNameSize);
+    static_assert(offsetof(Snapshot, fileCount) == 156 && offsetof(Snapshot, modelLight) == 208 &&
+                  offsetof(Snapshot, files) == 232);
+    static_assert(offsetof(Snapshot, draws) == 232 + kMaxFiles * kFileNameSize);
     static_assert(offsetof(Snapshot, objects) == offsetof(Snapshot, draws) + kMaxDraws * sizeof(Mesh));
     static_assert(offsetof(Snapshot, parts) == offsetof(Snapshot, objects) + kMaxObjects * sizeof(Object));
     static_assert(offsetof(Snapshot, bones) == offsetof(Snapshot, parts) + kMaxParts * sizeof(Mesh));

@@ -250,10 +250,11 @@ a diagnostic convenience rather than a release-qualification path.
 - the camera, the fog and the first-person weapon
 - all objects of the level with their meshes and poses, also those out of view
 - lights that come and go, such as muzzle flashes
-- the open stream files, which hold the meshes, and the meshes that were drawn
+- the files that hold the meshes, and the meshes that were drawn
 - everything that is drawn without a mesh, as triangles with their materials and textures: the HUD, menus, text, particles,
   decals and faces that talk
 - movies and the loading screen, in the same way
+- the 3D models of menus, such as the character on the selection screen, with their camera and their light
 - what happens to the whole picture, such as the colour grade and heat vision. Effects that are switched off in the settings are
   not in it
 

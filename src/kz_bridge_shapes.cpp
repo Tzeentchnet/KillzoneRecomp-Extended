@@ -322,6 +322,10 @@ namespace kz_bridge
                 if (!guest.copy(tile.address + row * tile.width * 4u, m_movieBytes.data() + ((tile.y + row) * now.width + tile.x) * 4u,
                                 tile.width * 4u))
                     return;
+        // The picture has 128, but that never counts: the selection screen, the only one that mixes a movie into what is behind it,
+        // lets the GS read the buffer as if it had no alpha, and use 255 instead (0x193604).
+        for (size_t alpha = 3u; alpha < m_movieBytes.size(); alpha += 4u)
+            m_movieBytes[alpha] = 0xFFu;
         m_movie.texture = now;
         m_movie.contents = contents;
     }
@@ -1081,7 +1085,9 @@ namespace kz_bridge
             std::memcpy(&value, ring->bytes + movieStart + (y * 32u + x) * 4u, 4u);
             return value;
         };
-        check(pixel(15, 0) == 15u && pixel(16, 0) == 1000u && pixel(1, 1) == 17u && pixel(31, 3) == 1063u, "its columns are put together");
+        constexpr uint32_t opaque = 0xFF000000u;
+        check(pixel(15, 0) == (opaque | 15u) && pixel(16, 0) == (opaque | 1000u) && pixel(1, 1) == (opaque | 17u) && pixel(31, 3) == (opaque | 1063u),
+              "its columns are put together");
         check(frame->vertices[1].uv[0] == 2.0f && frame->vertices[1].uv[1] == 0.5f, "it fills its texture");
         put(columns, 77u);
         play(1u, false);
