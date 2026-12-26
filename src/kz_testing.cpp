@@ -48,12 +48,15 @@ namespace
     constexpr int32_t kDeveloperMaxDifficulty = 2; // what the game returns for the "Shooterman" profile
     // The Intro script's screen names are one string table; "MemoryCardTest" was 0x3F0 bytes before "Logos".
     constexpr uint32_t kMenuNameSearch = 0x4000u;
+    constexpr uint32_t kLevelNameSearch = 0x4000u; // around the name of a level: the list of all of them
 
     constexpr int kChapters = 11;
 
     PS2Runtime::RecompiledFunction g_origSwitchToMenu = nullptr;
     PS2Runtime::RecompiledFunction g_origMovieOpen = nullptr;
     PS2Runtime::RecompiledFunction g_origSetLevelFile = nullptr;
+    PS2Runtime::RecompiledFunction g_origSetGameScript = nullptr;
+    std::string g_nextLevel; // KZ_NEXT_LEVEL, once it has replaced a level
     bool g_skipIntro = false;
     int g_skipMask = 3; // diagnostic KZ_SKIP_INTRO_MASK: 1 skips the logos, 2 the cinematic (WIN-06)
     bool g_logFrontEnd = false;
@@ -166,10 +169,22 @@ namespace
     }
 
     // SetLevelFile(gameInfo, const char *file): the campaign script passes "<chapter>.<name>" ("1.Trenches", "11.OTS").
+    // KZ_NEXT_LEVEL="5.Docks1" replaces the level that follows a finished one. The script's list has the names of all levels.
     void setLevelFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         if (ctx->pc == kzAddrs().setLevelFile)
         {
+            const char *wanted = std::getenv("KZ_NEXT_LEVEL");
+            if (wanted && *wanted && g_chosenChapter.load() != 0 && inRam(getRegU32(ctx, 5)))
+            {
+                if (const uint32_t next = findGuestString(rdram, getRegU32(ctx, 5), kLevelNameSearch, wanted))
+                {
+                    ctx->r[5] = _mm_set_epi64x(0, static_cast<int32_t>(next));
+                    g_nextLevel = wanted;
+                }
+                else
+                    std::printf("[kz] testing: KZ_NEXT_LEVEL: the game has no level %s\n", wanted);
+            }
             const uint32_t str = getRegU32(ctx, 5);
             if (inRam(str) && inRam(str + 64u))
             {
@@ -183,6 +198,23 @@ namespace
             }
         }
         g_origSetLevelFile(rdram, ctx, rt);
+    }
+
+    // SetGameScript(gameInfo, const char *script): the script passes "<level>.MissionScript" right after the level. The game
+    // copies up to 100 characters. The replaced level needs its own script: with another one, the player may never spawn.
+    void setGameScript(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        constexpr uint32_t kScriptName = 0x138u, kScriptNameSize = 100u;
+        const uint32_t info = getRegU32(ctx, 4);
+        if (ctx->pc != kzAddrs().setGameScript || g_nextLevel.empty() || !inRam(info))
+        {
+            g_origSetGameScript(rdram, ctx, rt);
+            return;
+        }
+        char name[kScriptNameSize] = {};
+        std::snprintf(name, sizeof(name), "%s.MissionScript", g_nextLevel.c_str());
+        std::memcpy(rdram + ((info + kScriptName) & kRamMask), name, sizeof(name));
+        returnValue(ctx, 0);
     }
 
     // Movie open (vtable 0x52EA78 +0x10): a1 is the file name as a String (pointer to its representation, characters at
@@ -463,6 +495,9 @@ void kzTestingInstall(PS2Runtime &runtime, bool isolatedMemoryCard)
         std::printf("[kz] testing: front-end hook FAILED\n");
     if ((g_startLevel > 0 || g_logFrontEnd) && !hook(runtime, kzAddrs().setLevelFile, &setLevelFile, &g_origSetLevelFile))
         std::printf("[kz] testing: level hook FAILED\n");
+    if (std::getenv("KZ_NEXT_LEVEL") &&
+        (!kzAddrs().setGameScript || !hook(runtime, kzAddrs().setGameScript, &setGameScript, &g_origSetGameScript)))
+        std::printf("[kz] testing: KZ_NEXT_LEVEL: mission script hook FAILED\n");
     if (g_skipIntro)
         std::printf("[kz] testing: skip intro\n");
     if (g_startLevel > 0)

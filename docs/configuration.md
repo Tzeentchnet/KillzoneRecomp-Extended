@@ -237,7 +237,12 @@ KZ_START_LEVEL=1..11
 KZ_START_DIFFICULTY=0..2
 KZ_DEFAULT_PROFILE=<name>
 KZ_FRONTEND_LOG=1
+KZ_NEXT_LEVEL=<chapter>.<level>
 ```
+
+`KZ_NEXT_LEVEL`, such as `5.Docks1`, replaces the level that follows the first finished one, so a test can reach any
+level of the campaign without playing the ones before it. It needs `KZ_START_LEVEL` or `KZ_FRONTEND_LOG`, and the USA
+version of the game.
 
 Use the native campaign menu with exact `Shooterman` for supported all-map testing. Direct chapter selection remains
 a diagnostic convenience rather than a release-qualification path.

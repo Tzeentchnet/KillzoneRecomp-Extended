@@ -60,6 +60,7 @@ const KzAddrs kKzAddrsUs = {
     .menuPageUpdate = 0x001A8958u,
     .switchToMenu = 0x001A9738u,
     .setLevelFile = 0x001B89A8u,
+    .setGameScript = 0x00435C40u,
     .movieOpen = 0x002DED00u,
     .movieRead = 0x002DEB98u,
     .movieInputEnd = 0x002DF800u,

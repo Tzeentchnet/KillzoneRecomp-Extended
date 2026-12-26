@@ -58,6 +58,7 @@ struct KzAddrs
     uint32_t menuPageUpdate; // front-end page update: script clock from menu+0x170 (ms), then <Page>Update (kz_movies.cpp)
     uint32_t switchToMenu;   // front-end screen transition (kz_testing.cpp)
     uint32_t setLevelFile;   // campaign level selection (kz_testing.cpp)
+    uint32_t setGameScript;  // its mission script, only known for the USA version (kz_testing.cpp)
     uint32_t movieOpen;     // movie object's open method
     uint32_t movieRead;     // player read callback
     uint32_t movieInputEnd; // end-of-input check
