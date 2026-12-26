@@ -18,7 +18,7 @@
 namespace kz_bridge
 {
     inline constexpr uint32_t kMagic = 0x52425A4Bu; // "KZBR"
-    inline constexpr uint32_t kVersion = 8;
+    inline constexpr uint32_t kVersion = 9;
     inline constexpr uint32_t kSlots = 3;
     inline constexpr uint32_t kMaxFiles = 128;
     inline constexpr uint32_t kFileNameSize = 96;
@@ -108,7 +108,7 @@ namespace kz_bridge
         SkinnedMesh = 1,
     };
 
-    enum MeshFlags : uint32_t
+    enum MeshFlags : uint16_t
     {
         WithWeapon = 1u << 0, // of a drawn mesh: it was drawn through the lens of the first-person weapon, such as its muzzle flash
         BlankFace = 1u << 1,  // of a part: a face that can have expressions, but without one. When the game draws the character, it draws a
@@ -127,7 +127,10 @@ namespace kz_bridge
         uint32_t firstBone; // range in Snapshot::bones, only for skinned meshes
         uint32_t boneCount;
         uint32_t part;    // of a drawn mesh: the index in Snapshot::parts of what it shows, at any level of detail, or kNone
-        uint32_t flags;
+        uint16_t flags;
+        // The game makes it from the materials. Among meshes that it does not sort by distance, it draws those with a lower
+        // number first, and with the same number those whose resource comes first in memory.
+        uint16_t sortKey;
         // Object to world, rows as in the game's memory. With OnScreen, it is object to screen: x goes from -1 (left) to 1 (right),
         // z from -1 (bottom) to 1 (top), and y is the depth.
         float matrix[16];
@@ -155,7 +158,8 @@ namespace kz_bridge
 
     enum ObjectFlags : uint32_t
     {
-        OwnBody = 1u << 0, // the player, whose body the game leaves out of the picture in first person
+        OwnBody = 1u << 0,   // the player, whose body the game leaves out of the picture in first person
+        HasMiddle = 1u << 1, // Object::middle is set
     };
 
     // Something that the game draws whenever it is in view. Its parts have the highest level of detail.
@@ -166,6 +170,7 @@ namespace kz_bridge
         uint32_t flags;
         uint32_t firstPart; // range in Snapshot::parts
         uint32_t partCount;
+        float middle[3]; // of the box around it in the world, in its current pose; there the game looks up its light
     };
 
     // A light that comes and goes, such as a muzzle flash.
@@ -190,6 +195,7 @@ namespace kz_bridge
         LineShape = 1u << 0,     // every two vertices are a line; otherwise every three are a triangle
         ColouredShape = 1u << 1, // the vertices have colours of their own
         NormalShape = 1u << 2,   // the vertices have normals
+        DecalShape = 1u << 3,    // lies on a surface; its depth, from -1 to 1, is 1/16383 closer to the camera, so that it is in front
     };
 
     // Something that the game makes out of a few triangles each frame: particles, coronas, decals, and all of the HUD, menus
@@ -224,7 +230,7 @@ namespace kz_bridge
         uint8_t writesDepth;
         uint8_t framebuffer;
         uint8_t alphaTest;
-        uint8_t alphaReference; // 128 is 1.0
+        uint8_t alphaReference; // the game halves it for the GS, where 128 is 1.0
         uint8_t clampU;
         uint8_t clampV;
         uint8_t filter;
@@ -385,7 +391,7 @@ namespace kz_bridge
     static_assert(std::atomic<uint32_t>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free);
     static_assert(sizeof(Header) == 64 && offsetof(Header, latest) == 32 && offsetof(Header, view) == 48);
     static_assert(sizeof(Camera) == 68 && sizeof(Fog) == 24 && sizeof(Weapon) == 8);
-    static_assert(sizeof(Mesh) == 96 && sizeof(Bone) == 48 && sizeof(Object) == 20 && sizeof(Light) == 28);
+    static_assert(sizeof(Mesh) == 96 && sizeof(Bone) == 48 && sizeof(Object) == 32 && sizeof(Light) == 28);
     static_assert(sizeof(Shape) == 44 && sizeof(Vertex) == 40 && sizeof(Layer) == 64 && sizeof(Texture) == 32 &&
                   sizeof(Effect) == 1044);
     static_assert(offsetof(Snapshot, camera) == 56 && offsetof(Snapshot, fog) == 124 && offsetof(Snapshot, weapon) == 148);

@@ -38,6 +38,7 @@ namespace kz_bridge
         constexpr uint32_t kThirdBuffer = 0x0055DA60u; // the texture for the buffer of the GS that movies are sent to
         constexpr uint32_t kDefaultMaterial = 0x0055DF38u;
         constexpr uint32_t kSettingsPtr = 0x00559178u;
+        constexpr uint32_t kDecalDepth = 0x00559005u; // a byte: 1 while the projection is the one for decals (0x1510B0)
         constexpr uint32_t kProgress = 0x0055A9D4u;
         constexpr uint32_t kProgressColour = 0x0055A978u;
         constexpr uint32_t kProgressTops = 0x00514018u;
@@ -198,7 +199,7 @@ namespace kz_bridge
             return true;
         }
 
-        // The same steps as in the game, which works with whole numbers. `colours` are blue, green, red and alpha.
+        // The same steps as in the game, which works with whole numbers and never rounds up. `colours` are blue, green, red and alpha.
         void makeGrade(const float (&settings)[3], const float (&colours)[3][4], uint8_t (&out)[256][4])
         {
             const auto byte = [](float value) { return static_cast<uint8_t>(std::clamp(static_cast<int>(value), 0, 255)); };
@@ -208,7 +209,7 @@ namespace kz_bridge
                 const float *from = colours[i / 128], *to = colours[i / 128 + 1];
                 for (uint32_t channel = 0; channel < 3u; ++channel)
                 {
-                    const int start = byte(from[2u - channel] * 255.0f + 0.5f), end = byte(to[2u - channel] * 255.0f + 0.5f);
+                    const int start = byte(from[2u - channel] * 255.0f), end = byte(to[2u - channel] * 255.0f);
                     const int colour = start + (((i % 128) * 2 * (end - start)) >> 8);
                     out[i][channel] = byte(static_cast<float>(colour - 128) * settings[0] + middle);
                 }
@@ -686,7 +687,8 @@ namespace kz_bridge
             break;
         }
         const uint32_t flags = (isLine ? LineShape : 0u) | (batch.colour.address ? ColouredShape : 0u) |
-                               (batch.normal.address && !isFlat ? NormalShape : 0u);
+                               (batch.normal.address && !isFlat ? NormalShape : 0u) |
+                               (!isFlat && guest.read<uint8_t>(kDecalDepth) == 1u ? DecalShape : 0u);
         Shape *shape = addShape(frame, pass, flags, m_layers, scissor, static_cast<uint32_t>(corners.size()));
         if (!shape)
             return;
@@ -957,8 +959,11 @@ namespace kz_bridge
         put(kContext + 0x110u, Matrix{0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1}); // a quarter turn
         batch({{1, 2, 3}, {0, 0, 0}, {0, 1, 0}}, false);
         reader.material(material, 2u, references);
+        put(kDecalDepth, uint8_t{1});
         draw(3u, 0xC1u, references, 3u);
-        check(frame->shapeCount == 2u && frame->layerCount == 2u && frame->shapes[1].pass == WorldShape && frame->shapes[1].flags == NormalShape &&
+        put(kDecalDepth, uint8_t{0});
+        check(frame->shapeCount == 2u && frame->layerCount == 2u && frame->shapes[1].pass == WorldShape &&
+                  frame->shapes[1].flags == (NormalShape | DecalShape) &&
                   frame->shapes[1].firstVertex == 12u && frame->shapes[1].vertexCount == 3u,
               "shape in the world");
         const Vertex &corner = frame->vertices[12];

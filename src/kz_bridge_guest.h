@@ -10,6 +10,8 @@
 
 namespace kz_bridge
 {
+    inline constexpr uint32_t kSortKey = 0x12u; // in every mesh resource; see Mesh::sortKey
+
     // The RAM without the part that belongs to the PS2's kernel, and the scratchpad.
     class Guest
     {
@@ -49,6 +51,7 @@ namespace kz_bridge
             return value;
         }
         uint32_t word(uint32_t address) const { return read<uint32_t>(address); }
+        uint16_t half(uint32_t address) const { return read<uint16_t>(address); }
 
     private:
         const uint8_t *m_rdram;

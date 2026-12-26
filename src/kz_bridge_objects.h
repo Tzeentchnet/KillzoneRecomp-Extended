@@ -46,6 +46,8 @@ namespace kz_bridge
         void readWeapon();
         void readLight(uint32_t light);
         bool begin(ObjectKind kind, uint32_t address, uint32_t flags = 0);
+        // The middle of the box around an object. False if the game has none.
+        bool findMiddle(uint32_t object, float (&middle)[3]) const;
         void end();
         void addModel(uint32_t resource, const Matrix &matrix, const Pose &pose, uint32_t depth = 0);
         void addLods(uint32_t count, uint32_t list, const Matrix &matrix, const Pose &pose, uint32_t depth);

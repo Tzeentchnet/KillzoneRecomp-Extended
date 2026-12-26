@@ -51,6 +51,11 @@ namespace kz_bridge
             kPickup, kWeaponPickup, kProjectile, kSensor, kDynamicOmniLight,
         };
 
+        // What returns the box around an object in the world, by its place in the vtable. Both functions keep the box in the
+        // object: six floats, first the lower corner.
+        constexpr uint32_t kGeometryBox = 0x003107A8u; // at +0x68, box at +0xA0
+        constexpr uint32_t kEntityBox = 0x00243A20u;   // at +0x78, box at +0xB0
+
         // Vtables of the mesh resources
         constexpr uint32_t kRegularStatic = 0x0053AEE0u;
         constexpr uint32_t kRegularSkinned = 0x0053BAC8u;
@@ -361,10 +366,34 @@ namespace kz_bridge
             ++m_frame->dropped;
             return false;
         }
-        m_frame->objects[m_frame->objectCount] = {address, kind, flags, m_frame->partCount, 0u};
+        Object &object = m_frame->objects[m_frame->objectCount];
+        object = {address, kind, flags, m_frame->partCount, 0u, {}};
+        if (findMiddle(address, object.middle))
+            object.flags |= HasMiddle;
         m_firstBone = m_frame->boneCount;
         m_boneCount = 0;
         return true;
+    }
+
+    bool ObjectReader::findMiddle(uint32_t object, float (&middle)[3]) const
+    {
+        const uint32_t vtable = m_guest->word(object);
+        const uint32_t place = m_guest->word(vtable + 0x68u) == kGeometryBox ? 0xA0u
+                               : m_guest->word(vtable + 0x78u) == kEntityBox ? 0xB0u
+                                                                             : 0u;
+        float box[2][3];
+        if (!place || !m_guest->copy(object + place, box, sizeof(box)))
+            return false;
+        float size = 0.0f;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const float length = box[1][axis] - box[0][axis];
+            if (!(length >= 0.0f && length < 1e6f)) // also if it is not a number
+                return false;
+            size += length;
+            middle[axis] = (box[0][axis] + box[1][axis]) / 2.0f;
+        }
+        return size > 0.0f; // otherwise the game has not needed it yet
     }
 
     // Objects without meshes do not count.
@@ -493,6 +522,7 @@ namespace kz_bridge
         out.kind = kind;
         out.file = kNone;
         out.resource = resource;
+        out.sortKey = m_guest->half(resource + kSortKey);
         out.part = m_frame->partCount++;
         if (kind == SkinnedMesh)
         {

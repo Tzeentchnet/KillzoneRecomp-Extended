@@ -258,9 +258,10 @@ namespace
             out = {};
             out.kind = kind;
             out.resource = resource;
+            out.sortKey = guest.half(resource + kSortKey);
             out.file = out.part = kNone;
             guest.copy(entry + 0x10u, out.matrix, sizeof(out.matrix));
-            out.flags = projectToScreen(guest, out.matrix) ? OnScreen : m_isWeapon ? WithWeapon : 0u;
+            out.flags = projectToScreen(guest, out.matrix) ? OnScreen : m_isWeapon ? WithWeapon : MeshFlags{};
             if (kind == SkinnedMesh)
             {
                 out.firstBone = frame.boneCount;
@@ -1086,6 +1087,7 @@ int kzBridgeSelfTest()
     put(flash + 0xA4u, 0xFF102030u);
     put(flash + 0xA8u, 2.0f);
 
+    put(rock + 0x10u, 0x39140002u);
     constexpr uint32_t crateEntry = 0x00540000u, soldierEntry = 0x00540080u;
     put(crateEntry + 0x10u, matrix(11, 22, 33));
     put(soldierEntry + 0x10u, matrix(100, 0, 0));
@@ -1119,6 +1121,7 @@ int kzBridgeSelfTest()
     check(frame->draws[0].part == 0u && frame->draws[1].part == 1u && frame->draws[2].part == kNone && frame->draws[1].boneCount == 2u,
           "drawn meshes know their part");
     check(!frame->draws[1].flags && frame->draws[2].flags == WithWeapon, "what is drawn with the weapon");
+    check(frame->draws[2].sortKey == 0x3914u && frame->parts[0].sortKey == 0x3914u && !frame->draws[0].sortKey, "the order of meshes");
     const Light &light = frame->lights[0];
     check(light.position[1] == 8.0f && light.range == 4.0f && light.intensity == 2.0f && light.colour == 0xFF102030u, "light");
 
