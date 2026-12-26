@@ -266,7 +266,9 @@ a diagnostic convenience rather than a release-qualification path.
 The other program can send mouse and keyboard input back while the player uses its window. The game treats that like input in
 its own window, with the same bindings and settings, and controllers work for both windows. While such a program is connected,
 F2 switches between its window and the game's own one, so that only one of them is there. The game goes on in the meantime, and
-its own window comes back when the other program ends. Apart from that, the game looks and plays the same.
+its own window comes back when the other program ends. The game also
+gives characters that are out of view a new pose in every frame, and not only every few frames, because the other program may show
+them in shadows and reflections. Apart from that, the game looks and plays the same.
 
 ```text
 KZ_BRIDGE=0|1|<name of the memory>

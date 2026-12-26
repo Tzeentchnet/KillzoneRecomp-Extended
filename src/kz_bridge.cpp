@@ -60,6 +60,9 @@
 //   Pictures: 0x16A0A8 copies one (a0 how), 0x15F4D8 blurs one.
 //   Movie player 0x2DF080 (a0 the player), which decodes the next picture and adds it to the frame.
 //   While a level loads, 0x1B4768 is called in each vertical blank. It draws the progress bar into the last frame.
+//   Poses: 0x250E28 updates all entities. 0x2414D8 stores in +0x68 of the animation controller (entity +0x104) whether the
+//   entity is in view. 0x1FF3A0 (a0 controller) then finishes the pose. Entities that are not close by only get a new pose every
+//   few frames, and in between the game blends the last two (at +0x150 and +0x1C0), but only while they are in view.
 //   A frame, also one of a menu or a movie, ends with 0x150190. *0x55A6B0 is the command buffer it was built in. The kick
 //   sends the one that *0x55A6B4 does not say.
 namespace
@@ -91,6 +94,8 @@ namespace
     constexpr uint32_t kBuiltBufferIndex = 0x0055A6B0u;
     constexpr uint32_t kReadStatic = 0x003F2398u;
     constexpr uint32_t kReadSkinned = 0x004002F8u;
+    constexpr uint32_t kFinishPose = 0x001FF3A0u;
+    constexpr uint32_t kIsInView = 0x68u; // a byte of the animation controller
     constexpr uint32_t kReadFromArchive = 0x001853CCu; // return address of the call that loads an object of a file
 
     // The game's hash of a pointer.
@@ -611,7 +616,7 @@ namespace
                                    g_origKick = nullptr, g_origGrade = nullptr, g_origGlow = nullptr, g_origFrameBlend = nullptr,
                                    g_origLensBlur = nullptr, g_origCapture = nullptr, g_origMovie = nullptr, g_origCopyPicture = nullptr,
                                    g_origBlurPicture = nullptr, g_origLoading = nullptr, g_origReadStatic = nullptr,
-                                   g_origReadSkinned = nullptr;
+                                   g_origReadSkinned = nullptr, g_origFinishPose = nullptr;
 
     // Almost every hook reads on entry only: the guest can yield inside the originals (kz_guest_call.h).
     void world(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
@@ -830,6 +835,19 @@ namespace
         g_origReadSkinned(rdram, ctx, rt);
     }
 
+    // Another renderer can show what is out of view, in shadows and reflections. This is all that the bridge changes in the game,
+    // which works out the byte again before it reads it anywhere else.
+    void finishPose(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (ctx->pc == kFinishPose)
+        {
+            const uint32_t isInView = (getRegU32(ctx, 4) + kIsInView) & 0x1FFFFFFFu;
+            if (isInView >= Guest::kRamStart && isInView < Guest::kRamSize)
+                rdram[isInView] = 1u;
+        }
+        g_origFinishPose(rdram, ctx, rt);
+    }
+
     bool hook(PS2Runtime &rt, uint32_t address, PS2Runtime::RecompiledFunction fn, PS2Runtime::RecompiledFunction &orig)
     {
         orig = rt.hasFunction(address) ? rt.lookupFunction(address) : nullptr;
@@ -874,6 +892,7 @@ void kzBridgeInstall(PS2Runtime &runtime, SDL_Window *window)
                     hook(runtime, kBlurPicture, &blurPicture, g_origBlurPicture) && hook(runtime, kLoading, &loading, g_origLoading) &&
                     hook(runtime, kReadStatic, &readStatic, g_origReadStatic) &&
                     hook(runtime, kReadSkinned, &readSkinned, g_origReadSkinned) &&
+                    hook(runtime, kFinishPose, &finishPose, g_origFinishPose) &&
                     hook(runtime, kEndScene, &endScene, g_origEndScene) && hook(runtime, a.kick, &kick, g_origKick);
     std::printf("[kz] bridge: %s \"%s\"\n", ok ? "publishing as" : "FAILED to install the hooks for", name.c_str());
 }
